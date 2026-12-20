@@ -12,7 +12,7 @@ from spire.schema import Kind, reset_flags_for
 BASE = "models/IRONCLAD-S49-v41954-ema.pt"
 SHA256 = "7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686"
 PRESETS = {"smoke": (.40, .02), "balanced": (.40, .02), "aggressive": (.60, .01),
-           "fast_kill": (.25, .02), "break50": (.65, .012)}
+           "fast_kill": (.25, .02), "break50": (.60, .012)}
 
 
 def flags(t):

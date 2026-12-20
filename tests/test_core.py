@@ -57,7 +57,7 @@ class Core(unittest.TestCase):
     def test_presets(self):
         for preset, alpha, pi in [("smoke", .4, .02), ("balanced", .4, .02),
                                   ("aggressive", .6, .01), ("fast_kill", .25, .02),
-                                  ("break50", .65, .012)]:
+                                  ("break50", .60, .012)]:
             raw = config(preset)
             path = TMP/(preset+".json")
             path.write_text(json.dumps(raw))
@@ -288,8 +288,8 @@ class Core(unittest.TestCase):
                 shape_score(.4, *bad)
         r = np.zeros(1)
         backfill(r, [Combat(3, "boss", end=0, turn=1, played=15, drawn=19, peak_turn_damage=350, strength=35)],
-                 True, .65, "highroll", 1.5, .65)
-        self.assertLessEqual(r[0], .65)
+                 True, .60, "highroll", 1.5, .65)
+        self.assertLessEqual(r[0], .60)
         win_sum = summarize([
             dict(result="win", fun=.52, seed="A", combats=[dict(turn=1, played=9, drawn=12, peak_turn_damage=130, strength=12, block=30)]),
             dict(result="win", fun=.30, seed="B", combats=[dict(turn=4, played=5, drawn=7, peak_turn_damage=60, strength=4, block=20)]),
@@ -298,7 +298,7 @@ class Core(unittest.TestCase):
         self.assertAlmostEqual(win_sum["fun_mean"], .41)
         out = []
         st = RolloutStore(out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
-        st.highroll = dict(alpha=.65, mode="highroll", reward_power=1.5, reward_ref=.65)
+        st.highroll = dict(alpha=.60, mode="highroll", reward_power=1.5, reward_ref=.65)
         st.begin_episode(0, [2])
         st._track(0).telemetry.append(Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER"))
         st.add_step(0, Facts(MsgType.OBS, 0, Kind.COMBAT, 1, 1, True, .9, 2, False), 0, 0, 0., 0., 0)
@@ -310,7 +310,7 @@ class Core(unittest.TestCase):
         st0.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 1, 1, False, 0., 0, False), combats_won=1)
         got_delta = float(out[0].rewards[0] - base_out[0].rewards[0])
         c_exp = combats([Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER")], True, 1)[0]
-        self.assertAlmostEqual(got_delta, .65 * shape_score(c_exp.score(), 1.5, .65), places=6)
+        self.assertAlmostEqual(got_delta, .60 * shape_score(c_exp.score(), 1.5, .65), places=6)
 
     def test_lethal_preview(self):
         from spire.schema import Table, CreatureKind, Verb, ActionCol as A, CreatureCol as C, VarCol as V
