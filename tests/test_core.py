@@ -1,0 +1,457 @@
+"""Exercise the actual patch without writing to the upstream checkout."""
+import ast
+import copy
+from dataclasses import replace
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+UP = ROOT/"upstream/spirenet"
+PATCH = ROOT/"patches/spirenet_highroll.patch"
+TEMP = tempfile.TemporaryDirectory()
+TMP = Path(TEMP.name)
+assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=UP, text=True).startswith("192d5c65")
+if subprocess.run(["git", "apply", "--reverse", "--check", str(PATCH)], cwd=UP,
+                  stderr=subprocess.DEVNULL).returncode == 0:
+    src = UP
+else:
+    src = TMP
+    for folder in ("spire", "configs", "scripts"):
+        shutil.copytree(UP/"py"/folder, TMP/"py"/folder, ignore=shutil.ignore_patterns("__pycache__"))
+    subprocess.run(["git", "apply", str(PATCH)], cwd=src, check=True)
+sys.path[:0] = [str(ROOT), str(src/"py")]
+
+from spire import train
+from spire.learner import Learner, PPOConfig
+from spire.model import SpireNet, ModelConfig
+from spire.proto import parse_frame
+from spire.rewards import Facts, RoomIds
+from spire.rollout import RolloutStore, RolloutConfig, gae, GAEConfig
+from spire.schema import Kind, MsgType, Result
+from spire.synth import FrameGen, random_frame
+from spire.tokenize import Tokenizer
+from spire.vocab import synthetic_vocab_catalog, Vocab
+from spire_highroll.highroll import (Combat, Snapshot, VALUE_CARDS, _damage_delta, _vocab_cache,
+                                      backfill, combats, diagnostics, speed, snapshot)
+from spire_highroll.warmstart import (BASE, SHA256, CriticWarmupManager, config, smoke_batch,
+                                      verify_outputs, sync, resume_args, latest_checkpoint, warmstart_from_ema)
+from spire_highroll.quick_eval import summarize, wilson
+
+
+class Core(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def test_presets(self):
+        for preset, alpha, pi in [("smoke", .4, .02), ("balanced", .4, .02),
+                                  ("aggressive", .6, .01), ("fast_kill", .25, .02)]:
+            raw = config(preset)
+            path = TMP/(preset+".json")
+            path.write_text(json.dumps(raw))
+            cfg = train.load_config(path)
+            self.assertEqual(train.build(train.TrainConfig, train.config_dict(cfg)).highroll, cfg.highroll)
+            smoke = preset == "smoke"
+            name = "smoke" if smoke else "highroll"
+            self.assertEqual(cfg.run_name, name)
+            self.assertEqual(cfg.highroll["sync_dir"], "/content/drive/MyDrive/SpireHighRoll/checkpoints/"+name)
+            self.assertEqual(cfg.highroll["critic_warmup_updates"], 3 if smoke else 10)
+            self.assertEqual(cfg.highroll["alpha"], alpha)
+            self.assertEqual(cfg.highroll["mode"], "fast_kill_only" if preset == "fast_kill" else "highroll")
+            self.assertEqual(cfg.actor.reset_flags, 15131)
+            self.assertEqual((cfg.actor.actors, cfg.actor.devices, cfg.hosts.envs_per_actor), (1, ("cuda:0",), 16))
+            self.assertFalse(cfg.learner.replica_device or cfg.learner.pipeline_prepare)
+            self.assertEqual(cfg.learner.iteration_samples, 4096 if smoke else 16384)
+            self.assertEqual(cfg.ppo.minibatch, 1024 if smoke else 2048)
+            self.assertEqual(cfg.ppo.micro_batch, cfg.ppo.minibatch)
+            self.assertEqual(cfg.learner.confident_keep, 1.)
+            self.assertEqual(cfg.learner.acting_weights, "online")
+            k = cfg.ppo.kickstart
+            self.assertTrue(k.on)
+            self.assertEqual((k.teacher, k.smooth, k.pi_coef), (BASE, (), pi))
+            m = cfg.model.config()
+            self.assertTrue(m.public_inputs_v2 and cfg.tokenizer.public_inputs_v2)
+            self.assertEqual((m.plan_slots, m.value_vmin, m.value_vmax), (1, -.5, 2.5))
+
+    def test_missing_resume(self):
+        raw = config("smoke")
+        raw["run_root"] = str(TMP/"missing")
+        for source in ("", str(TMP/"absent.pt")):
+            raw["resume_from"] = source
+            with self.assertRaisesRegex(FileNotFoundError, "--resume: checkpoint not found"):
+                train._learner_loop(raw, [], None, None, True, None, None, {})
+
+    def test_highroll_guards(self):
+        for invalid in ("practice", "constructed", "critic", "warmup"):
+            raw = config("smoke")
+            if invalid == "warmup":
+                raw["highroll"]["critic_warmup_updates"] = -1
+            elif invalid == "critic":
+                raw["ppo"]["critic"] = {}
+            else:
+                raw[invalid] = {"actors": 1}
+            path = TMP/"bad.json"
+            path.write_text(json.dumps(raw))
+            with self.assertRaises(AssertionError):
+                train.load_config(path)
+
+    def test_train_cli(self):
+        path = TMP/"cli.json"
+        raw = config("smoke")
+        path.write_text(json.dumps(raw))
+        checkpoint = TMP/"resume.pt"
+        args = ["--config", str(path), "--critic-warmup-updates", "0",
+                "--resume", "--resume-from", str(checkpoint)]
+        with patch.object(train, "Supervisor") as supervisor:
+            train.main(args)
+            cfg = supervisor.call_args.args[0]
+            self.assertEqual(cfg.highroll, dict(raw["highroll"], critic_warmup_updates=0))
+            self.assertTrue(supervisor.call_args.kwargs["resume"])
+            self.assertEqual(cfg.resume_from, str(checkpoint.resolve()))
+        del raw["highroll"]
+        path.write_text(json.dumps(raw))
+        with patch("sys.stderr") as err, self.assertRaises(SystemExit) as exc:
+            train.main(args)
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--critic-warmup-updates requires highroll config", err.write.call_args.args[0])
+
+    def test_speed_combo_stall(self):
+        for room in ("normal", "elite", "boss"):
+            self.assertEqual(speed(1, room), 1.)
+        self.assertEqual(speed(2, "elite"), .85)
+        c = Combat(1, "normal", played=15, drawn=19, strength=35, peak_turn_damage=120)
+        self.assertAlmostEqual(c.score(), 1.)
+        self.assertEqual(c.score("fast_kill_only"), 1.)
+        self.assertLess(replace(c, turn=11).score(), replace(c, turn=4).score())
+        self.assertAlmostEqual(replace(c, redundant=1).score(), .55)
+
+    def test_damage_and_value(self):
+        a = Snapshot(1, 1, [(0, 1, 100)], resources=(30, 60, 9), play="STRIKE", lethal=True)
+        b = replace(a, enemies=[(0, 1, 75)], lethal=False)
+        c = replace(b, enemies=[(0, 1, 40)])
+        d = replace(c, turn=2)
+        fight = combats([a, b, c, d], True)[0]
+        self.assertEqual((fight.peak_turn_damage, fight.redundant), (60, 1))
+        v = Vocab.load(UP/"host/vocab/vocab.json")
+        self.assertEqual(len(VALUE_CARDS), 7)
+        self.assertEqual(set(_vocab_cache(v).cards.values()), VALUE_CARDS)
+        for card in VALUE_CARDS:
+            self.assertEqual(combats([replace(a, play=card), b], True)[0].redundant, 0)
+        for r in [(31, 60, 9), (30, 61, 9), (30, 60, 10)]:
+            self.assertEqual(combats([a, replace(b, resources=r)], True)[0].redundant, 0)
+        late = combats([replace(a, turn=7, strength=99, block=400, played=20, drawn=20)], True)[0]
+        self.assertEqual((late.peak_turn_damage, late.strength, late.block, late.played, late.drawn), (0,)*5)
+
+    def test_enemy_reindex(self):
+        for model in (1, 2):
+            self.assertEqual(_damage_delta([(0, 1, 10), (0, model, 80)], [(0, model, 80)]), 10)
+        self.assertEqual(_damage_delta([(3, 1, 10), (4, 1, 80)], [(4, 1, 75)]), 15)
+
+    def test_escape_and_terminal(self):
+        escape = Snapshot(1, 1, [(0, 2, 90)])
+        outside = Snapshot(1, 0)
+        kill = Snapshot(2, 1, [(0, 4, 60)])
+        self.assertFalse(combats([escape, outside], True))
+        self.assertFalse(combats([escape], False, 0))
+        self.assertEqual(combats([escape], False, 1)[0].peak_turn_damage, 90)
+        fights = combats([escape, outside, kill], True)
+        self.assertEqual([c.end for c in fights], [2])
+        r = np.zeros(3)
+        backfill(r, fights, True, .4, "fast_kill_only")
+        np.testing.assert_allclose(r, [0., 0., .4])
+
+    def test_empty_fights(self):
+        for records in ([], [dict(result="loss", combats=[])]):
+            row = summarize(records)
+            self.assertEqual((row["mean_turns"], row["ftk_rate"], row["p90"]), (None, None, {}))
+            json.dumps(row, allow_nan=False)
+
+    def test_lethal_preview(self):
+        from spire.schema import Table, CreatureKind, Verb, ActionCol as A, CreatureCol as C, VarCol as V
+        from spire_highroll.highroll import is_single_action_lethal_ready
+        from types import SimpleNamespace
+        v = Vocab.load(UP/"host/vocab/vocab.json")
+        foe = np.zeros(len(C), dtype=int)
+        foe[[C.KIND, C.HP, C.MAX_HP, C.BLOCK, C.HITTABLE]] = [CreatureKind.ENEMY, 10, 30, 3, 1]
+        preview = np.zeros(len(V), dtype=int)
+        preview[[V.OWNER_TABLE, V.VAR_ID, V.SHOWN]] = [Table.CARDS, v.id("var_name", "Damage"), 13]
+        action = np.zeros(len(A), dtype=int)
+        action[A.VERB] = Verb.PLAY_CARD
+        tables = {Table.CREATURES: [foe], Table.POWERS: [], Table.VARS: [preview]}
+        f = SimpleNamespace(table=tables.__getitem__, actions=[action])
+        self.assertTrue(is_single_action_lethal_ready(f, v))
+        self.assertFalse(is_single_action_lethal_ready(f, v, [0]))
+        preview[V.SHOWN] = 12
+        self.assertFalse(is_single_action_lethal_ready(f, v))
+        preview[V.SHOWN] = 20
+        preview[V.TARGET_ROW] = -1
+        self.assertTrue(is_single_action_lethal_ready(f, v))
+        exact = preview.copy()
+        exact[V.TARGET_ROW], exact[V.SHOWN] = 0, 10
+        calculated = preview.copy()
+        calculated[V.VAR_ID] = v.id("var_name", "CalculatedDamage")
+        tables[Table.VARS] = [exact, calculated, preview]
+        self.assertFalse(is_single_action_lethal_ready(f, v))
+        calculated[V.TARGET_ROW] = 0
+        tables[Table.VARS].reverse()
+        self.assertTrue(is_single_action_lethal_ready(f, v))
+        from spire.schema import PowerCol as P
+        power = np.zeros(len(P), dtype=int)
+        power[P.POWER_ID] = v.id("power", "HARD_TO_KILL_POWER")
+        tables[Table.POWERS] = [power]
+        self.assertFalse(is_single_action_lethal_ready(f, v))
+        tables[Table.POWERS] = []
+        hidden = foe.copy()
+        hidden[C.HP] = -1
+        tables[Table.CREATURES] = [foe, hidden]
+        self.assertFalse(is_single_action_lethal_ready(f, v))
+        tables[Table.CREATURES] = [hidden]
+        self.assertFalse(is_single_action_lethal_ready(f, v))
+
+    def test_actor_and_learner(self):
+        from spire.actor import Actor, ActorConfig, EpisodeDist, EpisodeSampler, UniformPolicy
+        from spire.synth import FakeHost, FakeHostConfig
+        v, _ = synthetic_vocab_catalog()
+        tok = Tokenizer(v)
+        out = []
+        store = RolloutStore(out.append, RoomIds.from_vocab(v))
+        store.highroll = config()["highroll"]
+        host_cfg = FakeHostConfig(mean_decisions=15, win_prob=1., abort_prob=0., hashes=False)
+        hosts = [FakeHost(v, seed=i, config=host_cfg) for i in range(2)]
+        actor = Actor(hosts, UniformPolicy(0), tok, EpisodeSampler(EpisodeDist(), v, 0),
+                      ActorConfig(max_batch=8), store=store)
+        actor.run(max_decisions=75)
+        self.assertGreater(store.stats.wins, 0)
+        net = SpireNet(tok.layout, ModelConfig(d_model=64, n_layers=2, n_heads=4, d_ff=128,
+                       d_id=16, d_cond=16, d_static=32, value_bins=51))
+        lr = Learner(net, tok, PPOConfig(value_clip=None, epochs=1, minibatch=128, micro_batch=128),
+                     device="cpu")
+        lr.warmup = CriticWarmupManager(lr, 1)
+        self.assertIn("value_target_clip_rate", lr.update(out))
+        self.assertFalse(lr.opt.state)
+        lr.update(out)
+        self.assertTrue(lr.opt.state)
+
+    def test_native_frame(self):
+        v = Vocab.load(UP/"host/vocab/vocab.json")
+        f = parse_frame(random_frame(FrameGen(v), np.random.default_rng(1), Kind.COMBAT))
+        with patch.object(Vocab, "name", side_effect=AssertionError("uncached name lookup")):
+            s = snapshot(f, 0, v)
+        self.assertTrue(s.enemies)
+        self.assertEqual(s.room, "elite")
+
+    def test_macro_micro_backfill(self):
+        def episode(win, enabled, cap=4096):
+            out = []
+            store = RolloutStore(out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=2, max_pending_steps=cap))
+            if enabled:
+                store.highroll = dict(alpha=.4, mode="highroll")
+            store.begin_episode(0, [2])
+            tr = store._track(0)
+            for i, frame in enumerate([Snapshot(1, 1), Snapshot(1, 1), Snapshot(1, 0, combats_won=1),
+                                       Snapshot(2, 2, room="boss", combats_won=1)]):
+                f = Facts(MsgType.OBS, 0, Kind.COMBAT if frame.turn else Kind.MAP, 1 if i < 2 else 2,
+                          1 if i < 3 else 3, bool(frame.turn), .8, 2, False)
+                if not tr.telemetry_dropped:
+                    tr.telemetry.append(frame)
+                store.add_step(0, f, i, 0, 0., 0., 0)
+            self.assertEqual(tr.telemetry_dropped, cap == 2)
+            self.assertEqual(len(tr.telemetry), 0 if cap == 2 else 4)
+            self.assertEqual(sum(map(len, out)), 2 if cap == 2 else 0)
+            store.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN if win else Result.LOSS,
+                                       Kind.NONE, 2, 3, False, 0., 0, False))
+            self.assertEqual(store.stats.early_flushed_episodes, int(cap == 2))
+            self.assertEqual(sum(map(len, out)), 4)
+            return out
+        for win in (False, True):
+            early, baseline = episode(win, True, 2), episode(win, False, 2)
+            for segment, original in zip(early, baseline, strict=True):
+                np.testing.assert_array_equal(segment.rewards, original.rewards)
+            a, b = episode(win, True), episode(win, False)
+            delta = np.concatenate([s.rewards for s in a])-np.concatenate([s.rewards for s in b])
+            adv, _ = gae(a, GAEConfig(macro_micro=True, stitch_segments=True), rewards=delta)
+            if win:
+                self.assertTrue(adv[0] > 0 and adv[1] > 0 and delta[1] > 0 and delta[3] > 0)
+                self.assertEqual(delta[0], 0.)
+                self.assertLessEqual(delta.sum(), .4)
+            else:
+                np.testing.assert_array_equal(delta, 0.)
+                np.testing.assert_array_equal(adv, 0.)
+
+    def test_diagnostics(self):
+        stats = diagnostics([-.5, -.45, 0., 2.4, 2.5])
+        self.assertEqual(stats["value_target_clip_rate"], 0.)
+        self.assertEqual(stats["value_target_near_edge_rate"], .4)
+        self.assertEqual(diagnostics([-.51, -.5, 2.5, 2.51])["value_target_clip_rate"], .5)
+        self.assertEqual(diagnostics([-1., 3.], -1., 3.)["value_target_clip_rate"], 0.)
+        self.assertAlmostEqual(stats["value_target_p99"], 2.496)
+        self.assertEqual(stats["value_target_max"], 2.5)
+        self.assertAlmostEqual(wilson(50, 100)[0], .40383153)
+
+    def test_finite(self):
+        a = dict(logits=torch.tensor([1., -torch.inf]), value_logits=torch.zeros(3))
+        self.assertEqual(verify_outputs(a, a), 0.)
+        for b in [dict(a, logits=torch.ones(2)), dict(a, value_logits=torch.ones(3)),
+                  dict(a, logits=torch.tensor([1., torch.nan]))]:
+            with self.assertRaises(ValueError):
+                verify_outputs(a, b)
+
+    def test_real_critic(self):
+        torch.manual_seed(42)
+        tok = Tokenizer(synthetic_vocab_catalog()[0])
+        net = SpireNet(tok.layout, ModelConfig(d_model=64, n_layers=2, n_heads=4, d_ff=128,
+                       d_id=16, d_cond=16, d_static=32, value_bins=51)).eval()
+        learner = Learner(net, tok, PPOConfig(value_clip=None), device="cpu")
+        learner.teacher = copy.deepcopy(net).eval()
+        learner.teacher_sha256 = SHA256
+        with torch.no_grad():
+            next(net.parameters()).add_(.1)
+        warmstart_from_ema(learner)
+        manager = learner.warmup = CriticWarmupManager(learner, 3)
+        batch = smoke_batch(tok, "cpu")
+        before = {k: p.detach().clone() for k, p in net.named_parameters()}
+        logits = net(batch)["logits"].detach()
+        for i in range(3):
+            out = net(batch)
+            (out["value_logits"].sum()+out["pwin_logit"].sum()+out["logits"].softmax(-1)[:, 0].sum()).backward()
+            if not i:
+                ptr = [p.grad.data_ptr() for p in net.parameters() if p.grad is not None]
+            _, found = manager.step(learner)
+            learner.updates += 1
+            self.assertEqual((found.dtype, found.ndim, found.item()), (torch.float32, 0, 0.))
+            self.assertEqual(ptr, [p.grad.data_ptr() for p in net.parameters() if p.grad is not None])
+            after = net(batch)["logits"].detach()
+            self.assertTrue(torch.equal(logits, after) and torch.equal(logits.softmax(-1), after.softmax(-1)))
+        changed = {k.split(".")[0] for k,p in net.named_parameters() if not torch.equal(p, before[k])}
+        self.assertEqual(changed, {"val_dist", "aux_head"})
+        self.assertFalse(learner.opt.state)
+        self.assertEqual(learner.ema_steps, 3)
+        manager.params[0].grad.fill_(torch.inf)
+        self.assertEqual(manager.step(learner)[1].item(), 1.)
+
+    def test_sync(self):
+        raw = config("smoke")
+        raw["run_root"] = str(TMP/"local")
+        raw["highroll"]["sync_dir"] = str(TMP/"drive")
+        cfg = train.build(train.TrainConfig, raw)
+        (cfg.run_dir/"ckpt").mkdir(parents=True, exist_ok=True)
+        tok = Tokenizer(synthetic_vocab_catalog()[0])
+        net = SpireNet(tok.layout, ModelConfig(d_model=64, n_layers=2, n_heads=4, d_ff=128,
+                       d_id=16, d_cond=16, d_static=32, value_bins=51))
+        learner = Learner(net, tok, PPOConfig(value_clip=None), device="cpu")
+        learner.warmup = CriticWarmupManager(learner, 3)
+        out = net(smoke_batch(tok, "cpu"))
+        (out["value_logits"].sum() + out["pwin_logit"].sum()).backward()
+        learner.warmup.step(learner)
+        learner.updates = learner.version = 1
+        learner.save(cfg.run_dir/"ckpt/latest.pt")
+        state = cfg.run_dir/"train_state.json"
+        state.write_text(json.dumps({"updates": learner.updates}))
+        sync(cfg)
+        state.unlink()
+        args = resume_args(cfg)
+        self.assertEqual(args[:2], ["--resume", "--resume-from"])
+        self.assertEqual(json.loads(state.read_text())["updates"], 1)
+        checkpoint = torch.load(args[2], map_location="cpu", weights_only=True)
+        self.assertIn("torch", checkpoint["rng"])
+        self.assertTrue(checkpoint["warmup"]["state"])
+        learner.warmup = CriticWarmupManager(learner, 3)
+        checkpoint["warmup"]["param_groups"][0]["fused"] = True
+        torch.save(checkpoint, TMP/"from_cuda.pt")
+        learner.load(TMP/"from_cuda.pt")
+        self.assertFalse(learner.warmup.warmup_opt.param_groups[0]["fused"])
+        self.assertTrue(learner.warmup.warmup_opt.state)
+
+    def test_interrupted_sync(self):
+        raw = config("balanced")
+        root = TMP/"generations"
+        raw["highroll"]["sync_dir"] = str(root)
+        raw["run_root"] = str(TMP/"interrupted")
+        cfg = train.build(train.TrainConfig, raw)
+        (cfg.run_dir/"ckpt").mkdir(parents=True)
+        state = cfg.run_dir/"train_state.json"
+
+        def save(u):
+            torch.save({"counters": {"updates": u}}, cfg.run_dir/"ckpt/latest.pt")
+            state.write_text(json.dumps({"updates": u}))
+
+        self.assertEqual(latest_checkpoint(root), root/"full_latest.pt")
+        root.mkdir()
+        torch.save({"counters": {"updates": 0}}, root/"full_latest.pt")
+        (root/"train_state.json").write_text('{"updates":0}')
+        self.assertEqual(resume_args(cfg)[2], str(root/"full_latest.pt"))
+        save(1)
+        sync(cfg)
+        first = latest_checkpoint(root)
+        self.assertEqual(first, root/"gen_u000001/full_latest.pt")
+        save(2)
+        import os
+        replace_file = os.replace
+
+        def interrupt(src, dst):
+            if dst.name == "train_state.json":
+                raise OSError("interrupted")
+            replace_file(src, dst)
+
+        with patch("spire_highroll.warmstart.os.replace", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                sync(cfg)
+        self.assertTrue((root/"gen_u000002/full_latest.pt").is_file())
+        self.assertEqual(latest_checkpoint(root), first)
+        self.assertEqual(resume_args(cfg)[2], str(first))
+        self.assertEqual(json.loads(state.read_text())["updates"], 1)
+        state.write_text('{"updates":3}')
+        with self.assertRaisesRegex(RuntimeError, "incomplete checkpoint pair"):
+            sync(cfg)
+        self.assertEqual(latest_checkpoint(root), first)
+        save(2)
+        sync(cfg)
+        save(3)
+        sync(cfg)
+        self.assertEqual(sorted(d.name for d in root.glob("gen_u*")), ["gen_u000002", "gen_u000003"])
+        self.assertEqual(latest_checkpoint(root), root/"gen_u000003/full_latest.pt")
+
+    def test_final_checkpoint_required(self):
+        for reason, saved in (("final", False), (None, True), ("final", True)):
+            cfg = train.TrainConfig(run_name="smoke", run_root=str(TMP/f"shutdown-{reason}-{saved}"),
+                                    highroll=config("smoke")["highroll"], dashboard_interval_s=0,
+                                    topology="processes", vocab="synthetic", catalog="none")
+            sup = train.Supervisor(cfg, resume=False)
+            if saved:
+                (cfg.run_dir/"ckpt").mkdir(exist_ok=True)
+                (cfg.run_dir/"ckpt/latest.pt").touch()
+            if reason:
+                sup.agg.handle("checkpoint", 0, {"reason": reason})
+            with patch.object(sup, "_run_processes", return_value=0), patch.object(train, "GpuSampler"), \
+                    patch("spire_highroll.warmstart.sync") as publish, patch("builtins.print") as warn:
+                self.assertEqual(sup.run(), 0)
+                if reason and saved:
+                    publish.assert_called_once_with(sup.cfg)
+                else:
+                    publish.assert_not_called()
+                    self.assertIn("WARNING", warn.call_args.args[0])
+
+    def test_delivery(self):
+        cells = json.loads(next((ROOT/"notebooks").glob("*.ipynb")).read_text("utf8"))["cells"]
+        self.assertEqual(len(cells), 4)
+        for cell in cells:
+            ast.parse("".join(cell["source"]))
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if shell:
+            subprocess.run([shell, "-NoProfile", "-Command",
+                "foreach ($f in Get-ChildItem scripts/*.ps1) { $e=$null; "
+                "[System.Management.Automation.Language.Parser]::ParseFile($f.FullName,[ref]$null,[ref]$e) "
+                "| Out-Null; if ($e) {throw $e} }"], cwd=ROOT, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

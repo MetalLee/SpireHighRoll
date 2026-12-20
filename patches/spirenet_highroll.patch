@@ -1,0 +1,376 @@
+diff --git a/py/spire/actor.py b/py/spire/actor.py
+index 8db6eed..0bcbb30 100644
+--- a/py/spire/actor.py
++++ b/py/spire/actor.py
+@@ -1819,7 +1819,7 @@ class Actor:
+             env.terminal = f
+             result = terminal_result_name(f.result, facts.terminal_reason)
+             if self.store is not None and self.store.in_episode(env.env_id):
+-                outcome = self.store.end_episode(env.env_id, facts)
++                outcome = self.store.end_episode(env.env_id, facts, combats_won=int(f.gvals[G.COMBATS_WON]))
+                 if outcome == Outcome.OVERFLOW:
+                     result = "overflow"
+             if self.store is not None and env.scout_combat_id is not None:
+@@ -2238,6 +2238,8 @@ class Actor:
+                                 env.scout_combat_floor = -1
+                 store.add_scout_step(env.env_id, stored_facts)
+         elif store is not None:
++            if store.highroll:
++                from spire_highroll.highroll import snapshot
+             add = store.add_step
+             samples = b.samples
+             lp, vl = (logp if sel is None else logp[sel]).tolist(), (value if sel is None else value[sel]).tolist()
+@@ -2292,6 +2294,11 @@ class Actor:
+                 cycle = envs[i].cycle
+                 stored_facts = facts[i] if cycle is None else \
+                     facts[i]._replace(n_actions=facts[i].n_actions - len(cycle.active_bans))
++                if store.highroll:
++                    tr = store._track(envs[i].env_id)
++                    if not tr.telemetry_dropped:
++                        bans = () if cycle is None else cycle.active_bans
++                        tr.telemetry.append(snapshot(frames[i], a_list[k], self.vocab, bans))
+                 add(envs[i].env_id, stored_facts, samples[i], a_list[k], lp[k], vl[k], version, advice[k], judged[k],
+                     **extra[k])
+         on_decision = self.on_decision
+diff --git a/py/spire/learner.py b/py/spire/learner.py
+index 39f343b..42615cf 100644
+--- a/py/spire/learner.py
++++ b/py/spire/learner.py
+@@ -834,6 +834,7 @@ class Learner:
+         self.shaping_start_update: int | None = None
+         self._updates_offset = 0  # self.updates - self.version; immutable during training (read by prepare thread)
+         self.ema = copy.deepcopy(self.model).eval().requires_grad_(False)
++        self.warmup = None
+         self.tokenizer = tokenizer
+         if cfg.exploration_choice_uniform:
+             assert isinstance(tokenizer, Tokenizer), "choice-uniform exploration requires entity samples"
+@@ -1774,25 +1775,29 @@ class Learner:
+         mb_kl = st.mb_kl if rep is None else rep.combine(self._grads_a, st.mb_kl)
+         if pipeline and cfg.target_kl is not None:
+             st.stage_stop(mb_kl, n_pol, cfg.target_kl)
+-        gn = torch.nn.utils.clip_grad_norm_(self._params, cfg.grad_clip)
+-        found = (~torch.isfinite(gn)).to(torch.float32).reshape(())
+-        if self._cparams:  # the tower: its own clip; a non-finite tower gradient skips the step too (one optimizer)
+-            gn_c = torch.nn.utils.clip_grad_norm_(self._cparams, cfg.grad_clip)
+-            found = torch.maximum(found, (~torch.isfinite(gn_c)).to(torch.float32).reshape(()))
+-            with torch.no_grad():
+-                acc.critic_gn += torch.where(torch.isfinite(gn_c), gn_c, torch.zeros_like(gn_c)).reshape(())
+-        self._minibatch_lr(mb_kl / n_pol, acc)
+-        self.opt.found_inf = found  # type: ignore[attr-defined]  # fused AdamW skips the step on the device
+-        try:
+-            self.opt.step()
+-        finally:
+-            del self.opt.found_inf  # type: ignore[attr-defined]
+-        self._ema_step(found)
++        if self.warmup and self.updates < self.warmup.updates:
++            gn, found = self.warmup.step(self)
++        else:
++            gn = torch.nn.utils.clip_grad_norm_(self._params, cfg.grad_clip)
++            found = (~torch.isfinite(gn)).to(torch.float32).reshape(())
++            if self._cparams:  # the tower: its own clip; a non-finite tower gradient skips the step too (one optimizer)
++                gn_c = torch.nn.utils.clip_grad_norm_(self._cparams, cfg.grad_clip)
++                found = torch.maximum(found, (~torch.isfinite(gn_c)).to(torch.float32).reshape(()))
++                with torch.no_grad():
++                    acc.critic_gn += torch.where(torch.isfinite(gn_c), gn_c, torch.zeros_like(gn_c)).reshape(())
++            self._minibatch_lr(mb_kl / n_pol, acc)
++            self.opt.found_inf = found  # type: ignore[attr-defined]  # fused AdamW skips the step on the device
++            try:
++                self.opt.step()
++            finally:
++                del self.opt.found_inf  # type: ignore[attr-defined]
++            self._ema_step(found)
+         with torch.no_grad():
+             acc.gn_sum += torch.where(found > 0, torch.zeros_like(gn), gn).reshape(())
+             acc.gn_n += 1.0 - found
+             acc.skipped_dev += found
+-        self.opt.zero_grad(set_to_none=False)
++        if not self.warmup or self.updates >= self.warmup.updates:
++            self.opt.zero_grad(set_to_none=False)
+         if rep is not None:  # replicas' parameters = A's, replicas' gradients zeroed in place
+             rep.sync()
+         acc.minibatches += 1
+@@ -2126,7 +2131,7 @@ class Learner:
+             den["all"] = float(len(mb))
+             den["val"] = den["all"]
+         v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
+-        self.opt.zero_grad(set_to_none=True)
++        self.opt.zero_grad(set_to_none=not (self.warmup and self.updates < self.warmup.updates))
+         kl_sum = torch.zeros((), device=self.device)
+         ok = True
+         for micro in self._micro_batches(mb, sizes):
+@@ -2243,23 +2248,28 @@ class Learner:
+                               base_ent * pmf, base_ent / T.log_legal[i] * pmf)
+                 acc.micro += 1
+                 acc.samples += len(micro)
+-        params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
+-        if ok:
+-            gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+-            ok = bool(torch.isfinite(gn))
+-            acc.grad_norm(float(gn) if ok else float("nan"))
+-        if ok and self._cparams:  # the tower: its own clip (notes/critic/contract.md 4.3)
+-            gn_c = torch.nn.utils.clip_grad_norm_(self._cparams, cfg.grad_clip)
+-            ok = bool(torch.isfinite(gn_c))
+-            with torch.no_grad():
+-                acc.critic_gn += gn_c.reshape(()) if ok else 0.0
+-        if ok:
+-            self._minibatch_lr(kl_sum / den["pol"], acc)
+-            self.opt.step()
+-            self._ema_step()
++        if self.warmup and self.updates < self.warmup.updates:
++            gn, found = self.warmup.step(self, ok)
++            acc.grad_norm(float(gn) if not found.item() else float("nan"))
++            acc.skipped += int(found.item())
+         else:
+-            self.opt.zero_grad(set_to_none=True)
+-            acc.skipped += 1
++            params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
++            if ok:
++                gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
++                ok = bool(torch.isfinite(gn))
++                acc.grad_norm(float(gn) if ok else float("nan"))
++            if ok and self._cparams:  # the tower: its own clip (notes/critic/contract.md 4.3)
++                gn_c = torch.nn.utils.clip_grad_norm_(self._cparams, cfg.grad_clip)
++                ok = bool(torch.isfinite(gn_c))
++                with torch.no_grad():
++                    acc.critic_gn += gn_c.reshape(()) if ok else 0.0
++            if ok:
++                self._minibatch_lr(kl_sum / den["pol"], acc)
++                self.opt.step()
++                self._ema_step()
++            else:
++                self.opt.zero_grad(set_to_none=True)
++                acc.skipped += 1
+         acc.minibatches += 1
+         return float(kl_sum) / den["pol"]
+ 
+@@ -2559,6 +2569,7 @@ class Learner:
+             "sample_counts_by_kind": {Kind(int(k)).name: int(n) for k, n in zip(kinds, counts)},
+             "sample_share_by_kind": {Kind(int(k)).name: float(n / len(rb.kinds)) for k, n in zip(kinds, counts)},
+             "adv_mean": float(rb.advantages.mean()), "adv_std": float(rb.advantages.std()),
++            **(self._target_stats(rb.returns) if self.warmup else {}),
+             "return_mean": float(rb.returns.mean()), "value_mean": float(rb.values.mean()),
+             "reward_mean": float(rb.rewards.mean()),
+             "frac_single_action": float((rb.n_legal <= 1).mean()),
+@@ -2579,6 +2590,10 @@ class Learner:
+             raise RuntimeError("no publisher configured")
+         self.publisher.publish(self.acting_state_dict(), self.version)
+ 
++    def _target_stats(self, values):
++        from spire_highroll.highroll import diagnostics
++        return diagnostics(values, self.model.config.value_vmin, self.model.config.value_vmax)
++
+     def state(self) -> dict[str, Any]:
+         rng: dict[str, Any] = {"torch": torch.get_rng_state(), "numpy": self.rng.bit_generator.state}
+         if torch.cuda.is_initialized():
+@@ -2606,6 +2621,7 @@ class Learner:
+                 "released_at": self._plan_teach_released_at,
+             }
+         return {
++            **({"warmup": self.warmup.warmup_opt.state_dict()} if self.warmup else {}),
+             "format": 1, "config": self.cfg.to_dict(),
+             "model": self.model.state_dict(), "ema": self.ema.state_dict(), "optimizer": self.opt.state_dict(),
+             "counters": counters,
+@@ -2881,6 +2897,10 @@ class Learner:
+                 "param_groups": [{**g, "fused": cuda_opt} for g in optimizer_state["param_groups"]],
+             }
+         self.opt.load_state_dict(optimizer_state)
++        if self.warmup and "warmup" in ck:
++            for group in ck["warmup"]["param_groups"]:
++                group["fused"] = self.warmup.fused
++            self.warmup.warmup_opt.load_state_dict(ck["warmup"])
+         c = ck["counters"]
+         self.version, self.updates, self.samples_seen = int(c["version"]), int(c["updates"]), int(c["samples_seen"])
+         self._updates_offset = self.updates - self.version
+diff --git a/py/spire/rollout.py b/py/spire/rollout.py
+index 64e655c..4c63055 100644
+--- a/py/spire/rollout.py
++++ b/py/spire/rollout.py
+@@ -222,6 +222,7 @@ class RolloutStats:
+     steps_released: int = 0
+     steps_dropped: int = 0
+     segments_released: int = 0
++    early_flushed_episodes: int = 0
+     forced_releases: int = 0
+     # R07: steps shipped by a forced release (win / floors labels masked for good), by the episode's final outcome
+     censored_win_steps: int = 0
+@@ -399,11 +400,13 @@ class _Open:
+ 
+ 
+ class _Track:
+-    __slots__ = ("meta", "facts", "open", "pending", "n_steps", "released", "base", "stats", "fight_only", "scout")
++    __slots__ = ("meta", "facts", "telemetry", "telemetry_dropped", "open", "pending", "n_steps", "released", "base", "stats", "fight_only", "scout")
+ 
+     def __init__(self, meta: EpisodeMeta, stats: RolloutStats, fight_only: bool = False, scout: bool = False) -> None:
+         self.meta = meta
+         self.facts: list[Facts] = []
++        self.telemetry = []
++        self.telemetry_dropped = False
+         self.open = _Open(0)
+         self.pending: list[Segment] = []
+         self.n_steps = 0
+@@ -455,6 +458,7 @@ class RolloutStore:
+         self.rooms = rooms
+         self.cfg = config
+         self.reward_cfg = rewards
++        self.highroll = None
+         self.advice = advice
+         self.judged = judged
+         self.taste = taste
+@@ -647,7 +651,8 @@ class RolloutStore:
+         tr.stats.steps_added += 1
+         return True
+ 
+-    def end_episode(self, env_id: int, terminal: Facts, *, bootstrap_value: float | None = None,
++    def end_episode(self, env_id: int, terminal: Facts, *, combats_won: int | None = None,
++                    bootstrap_value: float | None = None,
+                     bootstrap_sample: Any = None, bootstrap_c: NDArray[np.float32] | None = None) -> Outcome:
+         """Close the episode with its TERMINAL frame; releases (WIN / LOSS / TRUNCATED) or drops
+         (ABORTED / overflow).
+@@ -670,6 +675,12 @@ class RolloutStore:
+             self._drop(env_id, "aborted")
+             return Outcome.ABORTED
+         targets = episode_targets([*tr.facts, terminal], self.rooms, self.reward_cfg)
++        # A forced release already shipped the prefix without a bonus. Keep the whole episode unshaped.
++        if self.highroll and not tr.telemetry_dropped and targets.outcome == Outcome.WIN:
++            from spire_highroll.highroll import backfill, combats
++            assert len(tr.telemetry) == len(targets.rewards)
++            backfill(targets.rewards, combats(tr.telemetry, True, combats_won), True,
++                     self.highroll["alpha"], self.highroll["mode"])
+         if tr.scout:  # nothing to release: counted in scout_stats
+             del self._tracks[env_id]
+             if targets.outcome.dropped:
+@@ -783,6 +794,9 @@ class RolloutStore:
+         del tr.pending[:n_segments]
+ 
+     def _force_release(self, tr: _Track) -> None:
++        tr.telemetry.clear()
++        tr.telemetry_dropped = True
++        tr.stats.early_flushed_episodes += int(tr.released == tr.base)
+         # Every sealed segment has its next step recorded, so its rewards are known.
+         self._release(tr, episode_targets(tr.facts, self.rooms, self.reward_cfg), len(tr.pending))
+         tr.stats.forced_releases += 1
+diff --git a/py/spire/train.py b/py/spire/train.py
+index b026238..926aa8c 100644
+--- a/py/spire/train.py
++++ b/py/spire/train.py
+@@ -349,6 +349,7 @@ class TrainConfig:
+     sampling_file: str = "sampling.json"
+     sampling_poll_s: float = 30.0
+     dashboard_interval_s: float = 0.0  # > 0: the supervisor rewrites <run>/dashboard.html this often (and at the end)
++    highroll: dict[str, Any] | None = None
+     run_start: int = 0  # set by the supervisor: number of starts of this run (1 = fresh); seeds the episode streams
+     resume_from: str = ""  # --resume-from: checkpoint to resume from instead of ckpt/latest.pt (e.g. a crash-*.pt)
+     migrate_public_history: bool = False  # one-time CLI migration; never persisted as a resume default
+@@ -418,6 +419,9 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
+     raw = tomllib.loads(p.read_text(encoding="utf-8")) if p.suffix == ".toml" else json.loads(p.read_text("utf-8"))
+     raw.update({k: v for k, v in overrides.items() if v is not None})
+     cfg = build(TrainConfig, raw)
++    if cfg.highroll:
++        assert not cfg.practice.enabled and not cfg.constructed.enabled and cfg.ppo.critic is None
++        assert cfg.highroll["critic_warmup_updates"] >= 0
+     check_forecast_flags(cfg)
+     check_practice(cfg)
+     check_constructed(cfg)
+@@ -1296,6 +1300,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
+                              critic_k=crit_cfg.draw_k if critic and crit_cfg is not None else 0,
+                              record_prog=cfg.ppo.shaping_fade_updates > 0 and cfg.ppo.shaping_end_scale != 1.0,
+                              barrier=barrier)
++        store.highroll = cfg.highroll
+         # the seed stream includes the run's start count: a resumed run never replays the episodes of an earlier
+         # start (py-review 5.6)
+         excluded_seeds = panel_seeds() | eval_panel_seeds(cfg)
+@@ -1444,6 +1449,10 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
+ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
+                   stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any]) -> None:
+     cfg = build(TrainConfig, cfg_d)
++    ckpt = cfg.run_dir / "ckpt" / "latest.pt"
++    src = Path(cfg.resume_from) if cfg.resume_from else ckpt
++    if resume and not src.is_file():
++        raise FileNotFoundError(f"--resume: checkpoint not found: {src}")
+     check_pipeline(cfg)
+     check_dual(cfg)
+     check_acting(cfg)
+@@ -1489,10 +1498,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
+                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
+                                      cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
+                       plan_k=plan_lib.k if plan_lib is not None else 0)
+-    ckpt = run_dir / "ckpt" / "latest.pt"
+-    src = Path(cfg.resume_from) if cfg.resume_from else ckpt
+-    if resume and cfg.resume_from and not src.exists():
+-        raise FileNotFoundError(f"--resume-from {src}: no such checkpoint")
++    if cfg.highroll:
++        from spire_highroll.warmstart import CriticWarmupManager, warmstart_from_ema
++        learner.warmup = CriticWarmupManager(learner, cfg.highroll["critic_warmup_updates"])
++        if not resume:
++            warmstart_from_ema(learner)
+     if cfg.migrate_public_history:
+         assert resume and src.is_file(), "public-history migration requires an existing resume checkpoint"
+     if cfg.migrate_seat_symmetry:
+@@ -1523,7 +1533,7 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
+         assert resume and src.is_file(), "crystal_mech migration requires an existing resume checkpoint"
+     if cfg.migrate_class_deck_mech:
+         assert resume and src.is_file(), "class_deck_mech migration requires an existing resume checkpoint"
+-    if resume and src.exists():
++    if resume:
+         ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
+                                 migrate_public_history=cfg.migrate_public_history,
+                                 migrate_seat_symmetry=cfg.migrate_seat_symmetry,
+@@ -1854,6 +1864,7 @@ class Aggregator:
+         self._t_emit = time.monotonic()
+         self.last_learner: dict[str, Any] = {}
+         self.learner_done = False
++        self.got_final_ckpt = False
+         self.learner_error: dict[str, Any] | None = None
+         self.sampling: dict[str, Any] = {}
+         self.last_eval: dict[str, Any] = {}
+@@ -1923,6 +1934,11 @@ class Aggregator:
+         elif kind == "checkpoint":
+             self.metrics.emit("checkpoint", **payload)
+             self.write_state()
++            if payload.get("reason") == "final":
++                self.got_final_ckpt = True
++            if self.cfg.highroll and payload.get("reason") == "interval":
++                from spire_highroll.warmstart import sync
++                sync(self.cfg)
+         elif kind == "learner_done":
+             self.learner_done = True
+         elif kind == "learner_ready":
+@@ -2299,7 +2315,8 @@ def _latest_per_slot(reps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+ 
+ 
+ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
+-    keep = ("loss_pi", "loss_v", "loss_win", "loss_floors", "loss_hp", "loss_ent_bonus", "loss_uniform_ce",
++    keep = ("value_target_p99", "value_target_max", "value_target_clip_rate", "value_target_near_edge_rate",
++            "loss_pi", "loss_v", "loss_win", "loss_floors", "loss_hp", "loss_ent_bonus", "loss_uniform_ce",
+             "behavior_kl_before_update", "behavior_importance_p99", "behavior_importance_max",
+             "gae_cut_segments", "gae_joined_cuts",
+             "entropy", "entropy_norm", "entropy_base", "entropy_base_norm",
+@@ -2432,6 +2449,12 @@ class Supervisor:
+             gpu.stop()
+         self.agg.maybe_emit(force=True)
+         self.agg.write_state()
++        if self.cfg.highroll and self.cfg.highroll["sync_on_finish"]:
++            if code == 0 and self.agg.got_final_ckpt and (self.run_dir / "ckpt/latest.pt").is_file():
++                from spire_highroll.warmstart import sync
++                sync(self.cfg)
++            else:
++                print("WARNING: run failed or final checkpoint missing. Keeping previous Drive checkpoint.", flush=True)
+         if code != 0:
+             self._write_failure(code)
+         self.metrics.emit("event", what="stop", reason=self.stop_reason, code=code)
+@@ -2778,8 +2801,15 @@ def main(argv: list[str] | None = None) -> int:
+                     help="with --migrate-seat-symmetry: discard all Adam moments and steps")
+     ap.add_argument("--duration", type=float, default=None, help="override duration_s")
+     ap.add_argument("--max-updates", type=int, default=None, help="override max_updates")
++    ap.add_argument("--critic-warmup-updates", type=int, default=None, help="override highroll.critic_warmup_updates")
+     a = ap.parse_args(argv)
+     cfg = load_config(a.config, duration_s=a.duration, max_updates=a.max_updates)
++    if a.critic_warmup_updates is not None:
++        if not cfg.highroll:
++            ap.error("--critic-warmup-updates requires highroll config")
++        if a.critic_warmup_updates < 0:
++            ap.error("--critic-warmup-updates must be nonnegative")
++        cfg = dataclasses.replace(cfg, highroll={**cfg.highroll, "critic_warmup_updates": a.critic_warmup_updates})
+     if a.migrate_public_history:
+         if not a.resume or not cfg.tokenizer.public_history:
+             ap.error("--migrate-public-history needs --resume and tokenizer.public_history=true")

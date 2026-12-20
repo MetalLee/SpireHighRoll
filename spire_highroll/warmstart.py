@@ -1,0 +1,192 @@
+"""Generate pinned S49 configs, initialize fresh learners and mirror checkpoints."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+
+import numpy as np
+import torch
+from spire.schema import Kind, reset_flags_for
+
+BASE = "models/IRONCLAD-S49-v41954-ema.pt"
+SHA256 = "7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686"
+PRESETS = {"smoke": (.40, .02), "balanced": (.40, .02), "aggressive": (.60, .01),
+           "fast_kill": (.25, .02)}
+
+
+def flags(t):
+    return reset_flags_for(t.forecast, calc=t.calc, map_in_combat=t.route_summary,
+                           known_draw_positions=t.known_draw_positions,
+                           structured_obs=t.structured_obs, public_inputs_v2=t.public_inputs_v2)
+
+
+def config(preset="balanced"):
+    from spire import train
+    from spire.tokenize import TokenizerConfig
+    alpha, pi = PRESETS[preset]
+    smoke = preset == "smoke"
+    name = "smoke" if smoke else "highroll"
+    path = Path(train.__file__).parents[1]/"configs/runs/S49-ironclad-19m-kick-v01140.json"
+    d = json.loads(path.read_text("utf8"))
+    d.update(run_name=name, run_start=0, highroll=dict(
+        mode="fast_kill_only" if preset == "fast_kill" else "highroll", alpha=alpha,
+        critic_warmup_updates=3 if smoke else 10, sync_on_finish=True,
+        sync_dir=f"/content/drive/MyDrive/SpireHighRoll/checkpoints/{name}"))
+    d["model"].update(public_inputs_v2=True, plan_slots=1)
+    d["tokenizer"].update(public_inputs_v2=True, removal_ratings="configs/removal-ratings.json")
+    d["actor"].update(actors=1, devices=["cuda:0"], min_group=16,
+                      reset_flags=flags(train.build(TokenizerConfig, d["tokenizer"])))
+    d["hosts"].update(envs_per_actor=16, real_config="configs/hosts/linux_lowmem.toml")
+    d["rollout"].update(max_pending_steps=4096)
+    d["learner"].update(device="cuda:0", replica_device=None, pipeline_prepare=False,
+                        acting_weights="online", confident_keep=1., checkpoint_interval_s=900.,
+                        iteration_samples=4096 if smoke else 16384)
+    batch = 1024 if smoke else 2048
+    d["ppo"].update(minibatch=batch, micro_batch=batch, kickstart=dict(
+        teacher=BASE, pi_coef=pi, v_coef=0., phase=1, fade_updates=1, smooth=[]))
+    return d
+
+
+class CriticWarmupManager:
+    def __init__(self, learner, updates):
+        self.updates = updates
+        model, cfg = learner.model, learner.cfg
+        head = model.val_dist if model.val_dist is not None else model.value_head
+        self.params = list(head.parameters()) + list(model.aux_head.parameters())
+        self.fused = self.params[0].is_cuda and hasattr(torch, "_fused_adamw_")
+        self.warmup_opt = torch.optim.AdamW(self.params, lr=cfg.lr, betas=cfg.betas,
+                                           weight_decay=cfg.weight_decay, eps=cfg.adam_eps,
+                                           fused=self.fused)
+
+    def step(self, learner, ok=True):
+        gn = torch.nn.utils.clip_grad_norm_(self.params, learner.cfg.grad_clip)
+        found = (~torch.isfinite(gn)).to(torch.float32).reshape(())
+        if not ok:
+            found.fill_(1.)
+        opt = self.warmup_opt
+        if self.fused:
+            opt.found_inf = found
+            try:
+                opt.step()
+            finally:
+                del opt.found_inf
+        elif not found.item():
+            opt.step()
+        learner._ema_step(found)
+        learner.opt.zero_grad(set_to_none=False)
+        return gn, found
+
+
+def smoke_batch(tok, device):
+    from spire.synth import FrameGen
+    from spire.proto import parse_frame
+    from spire.tokenize import batch_to
+    rng = np.random.default_rng(42)
+    gen = FrameGen(tok.vocab)
+    samples = []
+    for _ in range(3):
+        ctx = gen.random_ctx(rng)
+        ctx.reset_flags = flags(tok.config)
+        samples.append(tok.encode(parse_frame(gen.frame(rng, Kind.COMBAT, ctx))))
+    return batch_to(tok.collate(samples), device)
+
+
+def verify_outputs(left, right):
+    a, b = left["logits"], right["logits"]
+    legal = torch.isfinite(a)
+    if not torch.equal(legal, torch.isfinite(b)) or not legal.any() or (
+            not torch.isneginf(a[~legal]).all() or not torch.isneginf(b[~legal]).all()):
+        raise ValueError("invalid legal action mask")
+    key = "value_logits" if "value_logits" in left else "value"
+    diffs = [(a[legal]-b[legal]).abs().max(), (left[key]-right[key]).abs().max()]
+    diff = torch.stack(diffs).max().item()
+    if not diff < 1e-5:
+        raise ValueError(f"forward mismatch {diff}")
+    return diff
+
+
+@torch.no_grad()
+def warmstart_from_ema(learner):
+    # train.load_teacher already verifies tokenizer, vocab and catalog and strictly loads EMA.
+    teacher = learner.teacher
+    if learner.teacher_sha256 != SHA256 or teacher.config != learner.model.config:
+        raise ValueError("expected the pinned S49 v2.1 teacher and matching model config")
+    if learner.updates or learner.version or learner.samples_seen or learner.opt.state:
+        raise ValueError("warm start requires a fresh learner")
+    batch = smoke_batch(learner.tokenizer, learner.device)
+    expected = teacher(batch)
+    training = learner.model.training
+    for model in (learner.model, learner.ema):
+        model.load_state_dict(teacher.state_dict(), strict=True)
+        print("EMA forward max_abs_diff", verify_outputs(expected, model.eval()(batch)), flush=True)
+    learner.model.train(training)
+
+
+def atomic_copy(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    temp = dst.with_suffix(dst.suffix+".tmp")
+    shutil.copyfile(src, temp)
+    os.replace(temp, dst)
+
+
+def latest_checkpoint(sync_dir) -> Path:
+    root = Path(sync_dir)
+    pointer = root/"latest.txt"
+    if not pointer.exists():
+        return root/"full_latest.pt"  # legacy flat layout, or a new run
+    name = pointer.read_text().strip()
+    if not name.startswith("gen_u") or not name[5:].isdigit():
+        raise ValueError(f"invalid checkpoint pointer: {name}")
+    return root/name/"full_latest.pt"
+
+
+def _verify_pair(ckpt):
+    state = json.loads(ckpt.with_name("train_state.json").read_text())
+    counters = torch.load(ckpt, map_location="meta", weights_only=True)["counters"]
+    if counters["updates"] != state["updates"]:
+        raise RuntimeError("incomplete checkpoint pair")
+    return state["updates"]
+
+
+def sync(cfg):
+    root = Path(cfg.highroll["sync_dir"])
+    previous = latest_checkpoint(root).parent
+    state = cfg.run_dir/"train_state.json"
+    updates = json.loads(state.read_text())["updates"]
+    dest = root/f"gen_u{updates:06d}"
+    if dest == previous:  # interval and final save at the same update
+        _verify_pair(dest/"full_latest.pt")
+        return
+    atomic_copy(cfg.run_dir/"ckpt/latest.pt", dest/"full_latest.pt")
+    atomic_copy(state, dest/"train_state.json")
+    if _verify_pair(dest/"full_latest.pt") != updates:
+        raise RuntimeError("checkpoint changed during sync")
+    temp = root/"latest.txt.tmp"
+    temp.write_text(dest.name)
+    os.replace(temp, root/"latest.txt")
+    for old in root.glob("gen_u*"):
+        if old.name[5:].isdigit() and old.is_dir() and old not in (dest, previous):
+            shutil.rmtree(old)
+
+
+def resume_args(cfg):
+    root = Path(cfg.highroll["sync_dir"])
+    ckpt = latest_checkpoint(root)
+    state = ckpt.with_name("train_state.json")
+    if ckpt.parent == root and not ckpt.exists() and not state.exists():
+        return []
+    _verify_pair(ckpt)
+    atomic_copy(state, cfg.run_dir/"train_state.json")
+    return ["--resume", "--resume-from", str(ckpt)]
+
+
+if __name__ == "__main__":
+    from spire.train import load_config
+    p = argparse.ArgumentParser()
+    p.add_argument("--preset", choices=PRESETS, default="balanced")
+    args = p.parse_args()
+    data = config(args.preset)
+    path = Path("configs")/(data["run_name"]+"_a100.json")
+    path.write_text(json.dumps(data, indent=2))
+    print(path, load_config(path).actor.reset_flags)

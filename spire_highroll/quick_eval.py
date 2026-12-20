@@ -1,0 +1,122 @@
+"""Paired greedy A10 evaluation with a shared, deterministic panel."""
+import argparse
+from dataclasses import asdict
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import torch
+import spire
+from spire.actor import TorchPolicy
+from spire.evalpanel import evaluate, make_panel, paired_compare
+from spire.kickstart import load_teacher
+from spire.tokenize import Tokenizer
+from spire.train import load_config, load_vocab, make_hosts
+
+from .highroll import combats, snapshot
+from .warmstart import BASE, SHA256, smoke_batch, verify_outputs
+
+
+def wilson(wins, n):
+    z = 1.959963984540054
+    p = wins/n
+    d = 1+z*z/n
+    center = (p+z*z/(2*n))/d
+    half = z*math.sqrt(p*(1-p)/n+z*z/(4*n*n))/d
+    return [max(0., center-half), min(1., center+half)]
+
+
+def summarize(records):
+    fights = [c for r in records for c in r["combats"]]
+    wins = sum(r["result"] == "win" for r in records)
+    n = len(records)
+    return dict(wins=wins, n=n, win_rate=wins/n if n else None, wilson95=wilson(wins, n) if n else None,
+                mean_turns=float(np.mean([c["turn"] for c in fights])) if fights else None,
+                ftk_rate=float(np.mean([c["turn"] == 1 for c in fights])) if fights else None,
+                p90={k: float(np.percentile([c[k] for c in fights], 90))
+                     for k in ("played", "drawn", "peak_turn_damage", "strength", "block")} if fights else {},
+                top5_fun_seeds=sorted([(r["seed"], r["fun"]) for r in records if r["result"] == "win"],
+                                      key=lambda x: -x[1])[:5])
+
+
+def run(panel, tag, model, tok, cfg):
+    current, traces = {}, {}
+
+    def start(env, job):
+        if job:
+            current[env] = traces[job.seed] = []
+
+    def observe(env, frame, action):
+        current[env].append(snapshot(frame, action, tok.vocab))
+
+    def finish(record):
+        frames = traces.pop(record["seed"])
+        win = record["result"] == "win"
+        fights = combats(frames, win, record.get("combats_won"))
+        score = sum(c.score()*c.weight for c in fights)/sum(c.weight for c in fights) if fights else 0.
+        return dict(fun=score, combats=[dict(asdict(c), won=True) for c in fights])
+
+    hosts = make_hosts(cfg.hosts, cfg.hosts.envs_per_actor, seed=0, log_dir=cfg.run_dir/"eval-logs", name=tag)
+    try:
+        res, path = evaluate(panel, TorchPolicy(model, tok, mode="greedy"), tok, hosts,
+                             tag=tag, policy_info={"mode": "greedy"}, on_job=start,
+                             on_decision=observe, episode_extra=finish, round_budget_s=14400,
+                             max_episode_decisions=cfg.actor.max_episode_decisions)
+    finally:
+        for h in hosts:
+            h.close()
+    if res.partial or any(r["result"] not in {"win", "loss", "decision_cap", "turn_cap", "pile_cap"}
+                          for r in res.episodes):
+        raise RuntimeError(f"incomplete evaluation, inspect {path}")
+    return res.episodes
+
+
+@torch.no_grad()
+def export(src, dst, net, tok, catalog):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".pt.tmp")
+    script = Path(spire.__file__).parents[1] / "scripts/slim_checkpoint.py"
+    subprocess.run([sys.executable, script, str(src), str(tmp)], check=True)
+    restored, _ = load_teacher(tmp, tok, catalog, net.config)
+    device = next(net.parameters()).device
+    batch = smoke_batch(tok, device)
+    print("export max_abs_diff", verify_outputs(net.eval()(batch), restored.to(device)(batch)))
+    os.replace(tmp, dst)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--base", default=BASE)
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--seeds", type=int, default=100)
+    p.add_argument("--export", type=Path, required=True)
+    p.add_argument("--config", default="configs/highroll_a100.json")
+    args = p.parse_args()
+    cfg = load_config(args.config)
+    vocab, catalog = load_vocab(cfg)
+    tok = Tokenizer(vocab, cfg.tokenizer)
+    panel = make_panel("highroll-a10", args.seeds, ["IRONCLAD"], [10], rng_seed=41954)
+    results = {}
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    for name, path in (("base", args.base), ("highroll", args.ckpt)):
+        model, digest = load_teacher(path, tok, catalog, cfg.model.config())
+        if name == "base" and digest != SHA256:
+            raise ValueError("unexpected base SHA256")
+        results[name] = run(panel, name, model.to(device), tok, cfg)
+    paired = paired_compare(results["base"], results["highroll"])
+    if paired["all"]["pairs"] != args.seeds:
+        raise RuntimeError("unmatched evaluation seeds")
+    report = {name: summarize(rows) for name, rows in results.items()}
+    report["paired_base_vs_highroll"] = paired["all"]
+    summary = json.dumps(report, indent=2, allow_nan=False)
+    print(summary)
+    export(args.ckpt, args.export, model, tok, catalog)
+    args.export.with_suffix(".json").write_text(summary)
+
+
+if __name__ == "__main__":
+    main()

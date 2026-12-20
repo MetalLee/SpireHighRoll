@@ -1,0 +1,213 @@
+"""Public-frame telemetry. Index i always refers to the action from frame i."""
+import math
+from collections import Counter, defaultdict
+from functools import lru_cache
+from types import SimpleNamespace
+from dataclasses import dataclass, field
+
+import numpy as np
+from spire.schema import (ActionCol as A, CardCol, CreatureCol as C, CreatureKind,
+                          G, PowerCol as P, SeatCol as S, Table, VarCol as V, Verb)
+
+VALUE_CARDS = {"ALCHEMIZE", "FEED", "GENETIC_ALGORITHM", "HAND_OF_GREED", "NOT_YET", "REAPER_FORM", "WISH"}
+GUARDS = {"BUFFER_POWER", "HARDENED_SHELL_POWER", "HARD_TO_KILL_POWER", "ILLUSION_POWER",
+          "INTANGIBLE_POWER", "SLIPPERY_POWER"}
+
+
+@lru_cache(maxsize=8)
+def _vocab_cache(vocab):
+    # Synthetic vocabularies may lack entries. Never match their shared UNK id.
+    def ids(category, names):
+        return {i: name for name in names if (i := vocab.id(category, name)) > 1}
+
+    return SimpleNamespace(strength=ids("power", ["STRENGTH_POWER"]),
+                           guards=ids("power", GUARDS), cards=ids("card", VALUE_CARDS),
+                           damage=ids("var_name", ["Damage", "CalculatedDamage"]),
+                           calculated=vocab.id("var_name", "CalculatedDamage"),
+                           rooms={i: name.lower() for i, name in ids("enum:RoomType", ["Elite", "Boss"]).items()})
+
+
+ROOMS = {"normal": (1, 2., 4, 1.), "elite": (2, 2.5, 6, 1.5), "boss": (3, 3.5, 8, 2.)}
+
+
+def speed(turn, room):
+    ref, tau, *_ = ROOMS[room]
+    return .85 * math.exp(-max(0, turn-ref)/tau) + (.15 if turn == 1 else 0.)
+
+
+def scaled(x, base, cap):
+    return min(1., math.log1p(max(0, x-base))/math.log1p(cap))
+
+
+@dataclass
+class Combat:
+    act: int
+    room: str
+    end: int = 0
+    turn: int = 1
+    played: int = 0
+    drawn: int = 0
+    peak_turn_damage: int = 0
+    strength: int = 0
+    block: int = 0
+    redundant: int = 0
+
+    @property
+    def weight(self):
+        return .5*self.act*ROOMS[self.room][3]
+
+    def score(self, mode="highroll"):
+        s = speed(self.turn, self.room)
+        if mode == "fast_kill_only":
+            return s
+        if mode != "highroll":
+            raise ValueError(mode)
+        guard = 1/(1+max(0, self.turn-ROOMS[self.room][2])/3)
+        combo = .7*scaled(self.played, 5, 10) + .3*scaled(self.drawn, 7, 12)
+        base, cap = [(30, 90), (55, 160), (80, 260)][self.act-1]
+        burst = scaled(self.peak_turn_damage, base*(1.2 if self.room == "boss" else 1), cap)
+        scale = max(scaled(self.strength, 7, 28), scaled(self.block, 39, 161))
+        raw = .35*s + guard*(.25*burst + (self.redundant == 0)*(.25*combo+.15*scale))
+        return min(1., max(0., raw-.05*min(3, self.redundant)))
+
+
+@dataclass
+class Snapshot:
+    floor: int
+    turn: int
+    enemies: list[tuple[int, int, int]] = field(default_factory=list)
+    act: int = 1
+    room: str = "normal"
+    played: int = 0
+    drawn: int = 0
+    strength: int = 0
+    block: int = 0
+    resources: tuple = (0, 0, 0)
+    play: str = ""
+    lethal: bool = False
+    combats_won: int = 0
+
+
+def _lethal_rows(frame, vocab, banned):
+    """Require a legal targeted play with sufficient single-hit preview on the sole enemy."""
+    foes = [(i, row) for i, row in enumerate(frame.table(Table.CREATURES))
+            if row[C.KIND] == CreatureKind.ENEMY and row[C.HP] != 0]
+    if len(foes) != 1:
+        return set()
+    target, foe = foes[0]
+    if foe[C.HP] <= 0 or not foe[C.HITTABLE]:
+        return set()
+    ids = _vocab_cache(vocab)
+    if any(p[P.OWNER_ROW] == target and p[P.POWER_ID] in ids.guards for p in frame.table(Table.POWERS)):
+        return set()
+    amounts = {}
+    for v in frame.table(Table.VARS):
+        if v[V.OWNER_TABLE] != Table.CARDS or v[V.VAR_ID] not in ids.damage or v[V.TARGET_ROW] not in (-1, target):
+            continue
+        src = int(v[V.OWNER_ROW])
+        rank = 2*int(v[V.TARGET_ROW] == target) + int(v[V.VAR_ID] == ids.calculated)
+        if src not in amounts or rank > amounts[src][0]:
+            amounts[src] = (rank, int(v[V.SHOWN]))
+    return {i for i, a in enumerate(frame.actions)
+            if i not in banned and a[A.VERB] == Verb.PLAY_CARD and a[A.TGT_ROW] == target
+            and amounts.get(int(a[A.SRC_ROW]), (0, 0))[1] >= int(foe[C.HP])+int(foe[C.BLOCK])}
+
+
+def is_single_action_lethal_ready(frame, vocab, banned=()):
+    return bool(_lethal_rows(frame, vocab, banned))
+
+
+def snapshot(frame, action, vocab, banned=()):
+    g = frame.gvals
+    count = int(g[G.COMBATS_WON])
+    if not g[G.IN_COMBAT]:
+        return Snapshot(g[G.TOTAL_FLOOR], 0, combats_won=count)
+    ids = _vocab_cache(vocab)
+    seat = frame.table(Table.SEATS)[0]
+    foes = [(int(e[C.SLOT_ID]), int(e[C.MODEL_ID]), int(e[C.HP]))
+            for e in frame.table(Table.CREATURES) if e[C.KIND] == CreatureKind.ENEMY and e[C.HP] > 0]
+    strength = sum(int(p[P.AMOUNT]) for p in frame.table(Table.POWERS)
+                   if p[P.OWNER_ROW] == seat[S.CREATURE_ROW] and p[P.POWER_ID] in ids.strength)
+    a = frame.actions[action]
+    play = ""
+    if a[A.VERB] == Verb.PLAY_CARD:
+        card = frame.table(Table.CARDS)[a[A.SRC_ROW]]
+        play = ids.cards.get(int(card[CardCol.CARD_ID]), "OTHER")
+    lethal = _lethal_rows(frame, vocab, banned) if play else set()
+    room = ids.rooms.get(g[G.ROOM_TYPE], "normal")
+    return Snapshot(g[G.TOTAL_FLOOR], max(1, int(seat[S.TURN_NUMBER])), foes,
+                    min(3, max(1, g[G.ACT_INDEX]+1)), room,
+                    int(seat[S.CARDS_PLAYED_TURN]), int(seat[S.CARDS_DRAWN_TURN]),
+                    strength, int(seat[S.BLOCK]), tuple(int(seat[i]) for i in (S.HP, S.MAX_HP, S.GOLD)),
+                    play, bool(lethal) and action not in lethal, count)
+
+
+def _damage_delta(prev_enemies, cur_enemies):
+    """Stable named slots first. Match unlabelled survivors by model, highest HP first."""
+    old_slots = Counter(slot for slot, _, _ in prev_enemies)
+    new_slots = Counter(slot for slot, _, _ in cur_enemies)
+
+    def groups(enemies):
+        result = defaultdict(list)
+        for slot, model, hp in enemies:
+            key = ("slot", slot) if slot > 0 and max(old_slots[slot], new_slots[slot]) == 1 else ("model", model)
+            result[key].append(hp)
+        return result
+
+    before, after = groups(prev_enemies), groups(cur_enemies)
+    damage = 0
+    for key, hps in before.items():
+        remaining = sorted(after[key], reverse=True)
+        damage += sum(max(0, hp - (remaining[i] if i < len(remaining) else 0))
+                      for i, hp in enumerate(sorted(hps, reverse=True)))
+    return damage
+
+
+def combats(frames, won, terminal_combats_won=None):
+    """Only a counter increment or the winning terminal confirms a kill."""
+    result = []
+    prev = None
+    for i, cur in enumerate(frames):
+        if cur is None or not cur.turn:
+            prev = None
+            continue
+        if prev is None:
+            c = Combat(cur.act, cur.room)
+            damage = 0
+        elif prev.turn != cur.turn:
+            damage = 0
+        final = i+1 == len(frames)
+        nxt = None if final else frames[i+1]
+        count = terminal_combats_won if final else (nxt.combats_won if nxt else None)
+        killed = (count is not None and count > cur.combats_won) or (final and won)
+        continues = not killed and nxt is not None and nxt.turn > 0 and nxt.floor == cur.floor
+        if cur.turn <= 6:
+            if continues or killed:
+                damage += _damage_delta(cur.enemies, nxt.enemies if continues else [])
+                c.peak_turn_damage = max(c.peak_turn_damage, damage)
+            c.played = max(c.played, cur.played + int(bool(cur.play)))
+            c.drawn = max(c.drawn, cur.drawn)
+            c.strength = max(c.strength, cur.strength)
+            c.block = max(c.block, cur.block)
+        if continues and cur.lethal and cur.play and cur.play not in VALUE_CARDS:
+            if not any(b > a for a, b in zip(cur.resources, nxt.resources)):
+                c.redundant += 1
+        c.end, c.turn = i, cur.turn
+        if killed:
+            result.append(c)
+        prev = cur if continues else None
+    return result
+
+
+def backfill(rewards, fights, won, alpha, mode="highroll"):
+    if won and fights:
+        total = sum(c.weight for c in fights)
+        for c in fights:
+            rewards[c.end] += alpha*c.weight*c.score(mode)/total
+
+
+def diagnostics(values, vmin=-0.5, vmax=2.5):
+    x = np.asarray(values)
+    return dict(value_target_p99=float(np.percentile(x, 99)), value_target_max=float(x.max()),
+                value_target_clip_rate=float(np.mean((x < vmin) | (x > vmax))),
+                value_target_near_edge_rate=float(np.mean((x < vmin+.05) | (x > vmax-.10))))

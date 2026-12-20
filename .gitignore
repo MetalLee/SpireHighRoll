@@ -1,0 +1,15 @@
+﻿upstream/
+**/host/game/
+host_game_*.zip
+*.dll
+*.pck
+*.pt
+runs/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.ipynb_checkpoints/
+*.tmp
+*.bak
+fair-localization-eng.json
