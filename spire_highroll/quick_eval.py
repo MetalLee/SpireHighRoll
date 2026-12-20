@@ -62,7 +62,8 @@ def run(panel, tag, model, tok, cfg):
 
     hosts = make_hosts(cfg.hosts, cfg.hosts.envs_per_actor, seed=0, log_dir=cfg.run_dir/"eval-logs", name=tag)
     try:
-        res, path = evaluate(panel, TorchPolicy(model, tok, mode="greedy"), tok, hosts,
+        policy = TorchPolicy(model, tok, mode="greedy", use_graphs=cfg.actor.use_graphs)
+        res, path = evaluate(panel, policy, tok, hosts,
                              tag=tag, policy_info={"mode": "greedy"}, on_job=start,
                              on_decision=observe, episode_extra=finish, round_budget_s=14400,
                              max_episode_decisions=cfg.actor.max_episode_decisions)

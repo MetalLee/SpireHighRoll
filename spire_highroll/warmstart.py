@@ -35,11 +35,12 @@ def config(preset="balanced"):
         sync_dir=f"/content/drive/MyDrive/SpireHighRoll/checkpoints/{name}"))
     d["model"].update(public_inputs_v2=True, plan_slots=1)
     d["tokenizer"].update(public_inputs_v2=True, removal_ratings="configs/removal-ratings.json")
-    d["actor"].update(actors=1, devices=["cuda:0"], min_group=16,
+    d["actor"].update(actors=1, devices=["cuda:0"], min_group=16, compile=False, use_graphs=False,
                       reset_flags=flags(train.build(TokenizerConfig, d["tokenizer"])))
     d["hosts"].update(envs_per_actor=16, real_config="configs/hosts/linux_lowmem.toml")
     d["rollout"].update(max_pending_steps=4096)
     d["learner"].update(device="cuda:0", replica_device=None, pipeline_prepare=False,
+                        compile=False, cuda_graphs=True,
                         acting_weights="online", confident_keep=1., checkpoint_interval_s=900.,
                         iteration_samples=4096 if smoke else 16384)
     batch = 1024 if smoke else 2048
@@ -170,14 +171,62 @@ def sync(cfg):
             shutil.rmtree(old)
 
 
+def check_smoke(cfg, updates, started):
+    """Validate this smoke stage before resume_args can replace the local state."""
+    metrics = cfg.run_dir/"metrics.jsonl"
+    lines = metrics.read_text("utf8").splitlines() if metrics.is_file() else []
+    rows = [json.loads(line) for line in lines if line.strip()]
+    learn = [r for r in rows if r.get("kind") == "learner"]
+    if not learn:
+        raise RuntimeError(f"Smoke: no learner rows in {metrics}. Check the training output and {cfg.run_dir}/errors.jsonl")
+    if learn[-1]["updates"] != updates:
+        raise RuntimeError(f"Smoke: expected update {updates}, got {learn[-1]['updates']}")
+    if not all(r.get("kickstart", {}).get("teacher_evaluated") is True for r in learn):
+        raise RuntimeError("Smoke: kickstart teacher was not evaluated")
+    ckpt = latest_checkpoint(cfg.highroll["sync_dir"])
+    for path in (cfg.run_dir, ckpt.parent):
+        state = json.loads((path/"train_state.json").read_text())
+        if state["updates"] != updates or state.get("t", 0) < started:
+            raise RuntimeError(f"Smoke: stale state in {path}, expected update {updates} from this run. "
+                               "Check Drive sync and move old checkpoints/smoke aside before retrying.")
+    print({k: v for k, v in learn[-1].items() if k.startswith("value_target_")})
+    return _resume_from(cfg, ckpt)
+
+
+def check_training(cfg):
+    """Check the last supervisor run without restoring anything from Drive."""
+    from spire.metrics import read_jsonl
+    started = False
+    learned = final = None
+    for row in read_jsonl(cfg.run_dir/"metrics.jsonl"):
+        if row["kind"] == "event" and row.get("what") == "start":
+            started = True
+            learned = final = None
+        elif row["kind"] == "learner":
+            learned = row["updates"]
+        elif row["kind"] == "checkpoint" and row.get("reason") == "final":
+            final = row["updates"]
+    if not started or not learned:
+        raise RuntimeError("No learner updates in the latest training run")
+    if final != learned:
+        raise RuntimeError(f"Missing final checkpoint for update {learned}")
+    local = json.loads((cfg.run_dir/"train_state.json").read_text())["updates"]
+    drive = _verify_pair(latest_checkpoint(cfg.highroll["sync_dir"]))
+    if not final == local == drive:
+        raise RuntimeError(f"Checkpoint mismatch: final={final}, local={local}, Drive={drive}")
+
+
 def resume_args(cfg):
     root = Path(cfg.highroll["sync_dir"])
     ckpt = latest_checkpoint(root)
-    state = ckpt.with_name("train_state.json")
-    if ckpt.parent == root and not ckpt.exists() and not state.exists():
+    if ckpt.parent == root and not ckpt.exists() and not ckpt.with_name("train_state.json").exists():
         return []
+    return _resume_from(cfg, ckpt)
+
+
+def _resume_from(cfg, ckpt):
     _verify_pair(ckpt)
-    atomic_copy(state, cfg.run_dir/"train_state.json")
+    atomic_copy(ckpt.with_name("train_state.json"), cfg.run_dir/"train_state.json")
     return ["--resume", "--resume-from", str(ckpt)]
 
 

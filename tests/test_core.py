@@ -3,6 +3,7 @@ import ast
 import copy
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,9 +43,10 @@ from spire.tokenize import Tokenizer
 from spire.vocab import synthetic_vocab_catalog, Vocab
 from spire_highroll.highroll import (Combat, Snapshot, VALUE_CARDS, _damage_delta, _vocab_cache,
                                       backfill, combats, diagnostics, speed, snapshot)
-from spire_highroll.warmstart import (BASE, SHA256, CriticWarmupManager, config, smoke_batch,
+from spire_highroll.warmstart import (BASE, SHA256, CriticWarmupManager, check_smoke, check_training, config, smoke_batch,
                                       verify_outputs, sync, resume_args, latest_checkpoint, warmstart_from_ema)
 from spire_highroll.quick_eval import summarize, wilson
+from spire_highroll import colab, quick_eval
 
 
 class Core(unittest.TestCase):
@@ -69,6 +71,10 @@ class Core(unittest.TestCase):
             self.assertEqual(cfg.highroll["mode"], "fast_kill_only" if preset == "fast_kill" else "highroll")
             self.assertEqual(cfg.actor.reset_flags, 15131)
             self.assertEqual((cfg.actor.actors, cfg.actor.devices, cfg.hosts.envs_per_actor), (1, ("cuda:0",), 16))
+            self.assertIs(cfg.actor.compile, False)
+            self.assertIs(cfg.actor.use_graphs, False)
+            self.assertIs(cfg.learner.compile, False)
+            self.assertIs(cfg.learner.cuda_graphs, True)
             self.assertFalse(cfg.learner.replica_device or cfg.learner.pipeline_prepare)
             self.assertEqual(cfg.learner.iteration_samples, 4096 if smoke else 16384)
             self.assertEqual(cfg.ppo.minibatch, 1024 if smoke else 2048)
@@ -81,6 +87,98 @@ class Core(unittest.TestCase):
             m = cfg.model.config()
             self.assertTrue(m.public_inputs_v2 and cfg.tokenizer.public_inputs_v2)
             self.assertEqual((m.plan_slots, m.value_vmin, m.value_vmax), (1, -.5, 2.5))
+
+    def test_colab_mount_view(self):
+        base = "1 0 0:27 / /sys/fs/cgroup ro - cgroup2 cgroup rw\n"
+        other = "2 0 0:21 / /tmp rw - tmpfs tmpfs rw\n"
+        nested = "3 0 0:27 /../../jupyter-children /var/colab/cgroup/jupyter-children ro - cgroup2 cgroup2 rw\n"
+        cg = "0::/../../jupyter-children\n"
+        source = base + other + nested
+        self.assertEqual(colab._mount_view(source, cg), nested + base + other)
+        for mounts, proc in [(base, cg), (source, "0::/\n"), (nested + base, cg),
+                             (source.replace("/var/colab", "/unrelated"), cg)]:
+            self.assertIsNone(colab._mount_view(mounts, proc))
+
+        with patch.object(sys, "platform", "linux"), patch.object(subprocess, "run") as run, \
+                patch.object(Path, "read_text", side_effect=[base, cg, source, cg]), \
+                patch.dict(os.environ, LD_PRELOAD="existing.so"), \
+                patch.object(colab, "_build", return_value=TMP) as build:
+            self.assertEqual(colab.configure_dotnet(), {})
+            build.assert_not_called()
+            env = colab.configure_dotnet()
+            build.assert_called_once_with(nested + base + other)
+            self.assertEqual(env["LD_PRELOAD"], str(TMP/"view.so") + os.pathsep + "existing.so")
+            self.assertEqual(run.call_args.kwargs["env"]["SPIRE_DOTNET_MOUNTINFO"], str(TMP/"mountinfo"))
+            self.assertEqual(os.environ["LD_PRELOAD"], "existing.so")
+
+    def test_eval_uses_actor_graph_setting(self):
+        cfg = train.build(train.TrainConfig, config())
+        with patch.object(quick_eval, "make_hosts", return_value=[]), \
+                patch.object(quick_eval, "TorchPolicy") as policy, \
+                patch.object(quick_eval, "evaluate", return_value=(unittest.mock.Mock(partial=False, episodes=[]), None)):
+            quick_eval.run([], "test", None, None, cfg)
+            self.assertIs(policy.call_args.kwargs["use_graphs"], False)
+
+    def test_smoke_validation(self):
+        raw = config("smoke")
+        raw["run_root"] = str(TMP/"smoke-test")
+        drive = TMP/"smoke-drive"
+        raw["highroll"]["sync_dir"] = str(drive)
+        cfg = train.build(train.TrainConfig, raw)
+        cfg.run_dir.mkdir(parents=True)
+        metrics = cfg.run_dir/"metrics.jsonl"
+        for content in ("", '{"kind":"event"}'):
+            metrics.write_text(content)
+            with self.assertRaisesRegex(RuntimeError, "no learner rows"):
+                check_smoke(cfg, 10, started=1)
+        local = cfg.run_dir/"train_state.json"
+        drive.mkdir()
+        for updates in (10, 12):
+            metrics.write_text(json.dumps(dict(kind="learner", updates=updates,
+                                              kickstart=dict(teacher_evaluated=True))))
+            state = json.dumps(dict(updates=updates, t=2))
+            local.write_text(state)
+            for old, t in ((updates-2, 2), (updates, 0)):
+                (drive/"train_state.json").write_text(json.dumps(dict(updates=old, t=t)))
+                torch.save({"counters": {"updates": old}}, drive/"full_latest.pt")
+                with self.assertRaisesRegex(RuntimeError, "stale state"):
+                    check_smoke(cfg, updates, started=1)
+                self.assertEqual(local.read_text(), state)
+            (drive/"train_state.json").write_text(state)
+            local.write_text('{"updates": 0, "t": 2}')
+            with self.assertRaisesRegex(RuntimeError, "stale state"):
+                check_smoke(cfg, updates, started=1)
+            local.write_text(state)
+            self.assertEqual(check_smoke(cfg, updates, started=1), resume_args(cfg))
+
+    def test_training_validation(self):
+        drive = TMP/"train-drive"
+        cfg = train.TrainConfig(run_name="highroll", run_root=str(TMP/"training"),
+                                highroll={"sync_dir": str(drive)})
+        cfg.run_dir.mkdir(parents=True)
+        drive.mkdir()
+        local = cfg.run_dir/"train_state.json"
+        state = '{"updates": 5, "local": true}'
+        local.write_text(state)
+        metrics = cfg.run_dir/"metrics.jsonl"
+        start = '{"kind":"event","what":"start"}\n'
+        learner = '{"kind":"learner","updates":5}\n'
+        final = '{"kind":"checkpoint","reason":"final","updates":5}\n'
+        history = start + learner + final
+        for events, message in [(final, "No learner updates"), (learner, "Missing final")]:
+            metrics.write_text(history + start + events)
+            with self.assertRaisesRegex(RuntimeError, message):
+                check_training(cfg)
+        metrics.write_text(history)
+        for updates in (4, 5):
+            torch.save({"counters": {"updates": updates}}, drive/"full_latest.pt")
+            (drive/"train_state.json").write_text(json.dumps(dict(updates=updates)))
+            if updates == 4:
+                with self.assertRaisesRegex(RuntimeError, "Checkpoint mismatch"):
+                    check_training(cfg)
+            else:
+                check_training(cfg)
+            self.assertEqual(local.read_text(), state)
 
     def test_missing_resume(self):
         raw = config("smoke")
@@ -445,6 +543,15 @@ class Core(unittest.TestCase):
         self.assertEqual(len(cells), 4)
         for cell in cells:
             ast.parse("".join(cell["source"]))
+        build = "".join(cells[0]["source"])
+        self.assertIn("https://github.com/MetalLee/SpireHighRoll.git", build)
+        self.assertIn('("A100", "H100")', build)
+        self.assertIn("env={**os.environ, **dotnet_env}", build)
+        self.assertLess(build.index("assets.is_file()"), build.index("dotnet-install.sh"))
+        self.assertLess(build.index("dotnet-install.sh"), build.index("dotnet_env = configure_dotnet()"))
+        self.assertLess(build.index("configure_dotnet()"), build.index("make-publicized.sh"))
+        self.assertIn("check_smoke(", "".join(cells[1]["source"]))
+        self.assertEqual(cells[2]["source"][-1], "check_training(cfg)")
         shell = shutil.which("powershell") or shutil.which("pwsh")
         if shell:
             subprocess.run([shell, "-NoProfile", "-Command",

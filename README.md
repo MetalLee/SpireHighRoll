@@ -13,7 +13,18 @@ python -m pip install "numpy>=2" "torch>=2.7"
 python -m unittest tests/test_core.py -v
 ```
 
-用自己的 Steam 账号打开 `steam://open/console`，按所购版本的历史 depot 清单运行 `download_depot <AppID> <DepotID> <v0.114.0的ManifestID>`。使用控制台打印的独立下载目录，确认其中有 `release_info.json`、`SlayTheSpire2.pck` 和 `data_sts2_*`。本机无需 .NET。
+Windows 的 v0.114.0 对应 Steam `public-beta` 分支的 Build `26909018`。已有独立的 v0.114.0 目录可直接打包。缺少文件时，用持有游戏的账号打开 `steam://open/console`，尝试 `download_depot 2868840 2868841 4050608647829094730`。不要用旧的正式版清单 `5729339753299691508`，它对应 v0.111.1。
+
+如果遇到 `Access Denied`，可用 [SteamRE/DepotDownloader](https://github.com/SteamRE/DepotDownloader/releases) 的 Windows x64 独立版指定分支。本次用 3.4.0 验证通过。在项目根目录执行以下命令，将示例中的程序路径换成实际路径，用 Steam 手机端扫码登录。命令只下载打包需要的文件，目标目录独立于 Steam 安装目录。历史清单是否可用仍由 Steam 决定。
+
+```powershell
+$files = Join-Path $env:TEMP 'SpireHighRoll-assets.txt'
+python -c "import runpy; a=runpy.run_path('upstream/spirenet/host/tools/prepare_game_dir.py')['ASSEMBLIES']; print('release_info.json', 'SlayTheSpire2.pck', *['data_sts2_windows_x86_64/'+n for n in a], sep=chr(10))" | Set-Content -Encoding ascii $files
+if ($LASTEXITCODE -ne 0) { throw 'Could not generate the depot file list.' }
+& 'D:\Tools\DepotDownloader.exe' -app 2868840 -depot 2868841 -manifest 4050608647829094730 -branch public-beta -dir 'D:\SteamDepot\v0.114.0' -filelist $files -qr
+```
+
+下载成功后，用包含 `release_info.json`、`SlayTheSpire2.pck` 和 `data_sts2_*` 的目录打包。本机无需安装 .NET。
 
 ```powershell
 .\scripts\prepare_assets_local.ps1 -Install 'D:\SteamDepot\v0.114.0'
@@ -23,12 +34,20 @@ python -m unittest tests/test_core.py -v
 
 ## 2 · Colab A100
 
-打开 [四格 Notebook](notebooks/SpireHighRoll_Colab_A100.ipynb)，选择 A100。填入你的 SpireHighRoll 仓库地址，或先把项目放在 `/content/SpireHighRoll`。
+在 [Colab 打开四格 Notebook](https://colab.research.google.com/github/MetalLee/SpireHighRoll/blob/main/notebooks/SpireHighRoll_Colab_A100.ipynb)，优先选择 A100。也允许 H100，首次训练只在 A100 40GB 上验证过。CLI 申请返回 503 时可以尝试网页连接，连接前先检查已有实例，避免重复计费。网页显示已连接后仍需执行代码。若 CLI 已在同一实例启动训练，请勿重复运行。
+
+第一格已预填仓库地址。如果已有 `/content/SpireHighRoll`，它会沿用现有代码。要使用新提交，请等当前训练完成并确认 Drive 已同步，再在新运行时打开最新 Notebook。续训时运行第 1 格和第 3 格即可。
 
 1. 构建并校验 .NET 9 宿主，下载并核对 19.44M 参数的 S49 EMA。默认 `balanced`，可选 `aggressive` 或 `fast_kill`。
 2. 独立自检跑到第 10 次更新，验证教师参与，再从 `checkpoints/smoke/` 恢复到第 12 次。
 3. 正式训练两小时。每 15 分钟及正常结束时同步至 `checkpoints/highroll/`。重复执行本格会恢复训练。三种正式预设共用此目录，独立实验请先另存整个目录。
 4. 用相同 100 个种子做配对评测，输出胜率和 95% Wilson 区间、首回合击杀率、各战斗前六回合峰值的 P90 与 Top-5 爽局种子。通过前向校验后在 `exports/` 保存 EMA 与 JSON 报告。
+
+### 首跑兼容性
+
+- 部分 Colab 环境同时列出根 cgroup 和嵌套的 `jupyter-children` 挂载，曾导致 .NET 9 启动崩溃。第一格检测到这一布局时，用 GCC 生成临时库，通过子进程的 `LD_PRELOAD` 让 CoreCLR 优先读取匹配的挂载记录。系统挂载和资源限额保持原样。
+- 首次编译曾让宿主等待超过 180 秒，采样端 CUDA Graphs 也曾触发非法显存访问。各预设默认关闭采样端和学习端的 `torch.compile`，关闭采样及评测端 CUDA Graphs，保留学习端 CUDA Graphs。
+- 自检失败时先查看训练输出和 `upstream/spirenet/runs/smoke/errors.jsonl`。若提示旧的 Drive 自检状态，先将 `checkpoints/smoke` 另存，再重跑第 2 格。保留正式训练的 `checkpoints/highroll`。
 
 关注 `metrics.jsonl` 的 `value_target_clip_rate`（目标低于 1%）和 `rollout.early_flushed_episodes`。正常对局在终局时回填奖励。待处理步数超过 4096 时，系统会提前释放已封存的片段以限制内存占用，该局只保留原始奖励，不再追加 HighRoll 奖励。判斩杀仅使用单敌、单次伤害的指定目标预览。自动结算期间只能观察相邻决策帧的净变化。100 局结果适合初筛。
 
