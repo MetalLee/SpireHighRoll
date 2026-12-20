@@ -56,29 +56,36 @@ class Core(unittest.TestCase):
 
     def test_presets(self):
         for preset, alpha, pi in [("smoke", .4, .02), ("balanced", .4, .02),
-                                  ("aggressive", .6, .01), ("fast_kill", .25, .02)]:
+                                  ("aggressive", .6, .01), ("fast_kill", .25, .02),
+                                  ("break50", .65, .012)]:
             raw = config(preset)
             path = TMP/(preset+".json")
             path.write_text(json.dumps(raw))
             cfg = train.load_config(path)
             self.assertEqual(train.build(train.TrainConfig, train.config_dict(cfg)).highroll, cfg.highroll)
             smoke = preset == "smoke"
-            name = "smoke" if smoke else "highroll"
+            b50 = preset == "break50"
+            name = "smoke" if smoke else ("break50" if b50 else "highroll")
             self.assertEqual(cfg.run_name, name)
             self.assertEqual(cfg.highroll["sync_dir"], "/content/drive/MyDrive/SpireHighRoll/checkpoints/"+name)
-            self.assertEqual(cfg.highroll["critic_warmup_updates"], 3 if smoke else 10)
+            self.assertEqual(cfg.highroll["critic_warmup_updates"], 3 if smoke else (15 if b50 else 10))
             self.assertEqual(cfg.highroll["alpha"], alpha)
+            self.assertEqual(cfg.highroll["reward_power"], 1.5 if b50 else 1.0)
+            self.assertEqual(cfg.highroll["reward_ref"], .65 if b50 else 1.0)
             self.assertEqual(cfg.highroll["mode"], "fast_kill_only" if preset == "fast_kill" else "highroll")
             self.assertEqual(cfg.actor.reset_flags, 15131)
-            self.assertEqual((cfg.actor.actors, cfg.actor.devices, cfg.hosts.envs_per_actor), (1, ("cuda:0",), 16))
+            self.assertEqual((cfg.actor.actors, cfg.actor.devices, cfg.hosts.envs_per_actor),
+                             (1, ("cuda:0",), 24 if b50 else 16))
             self.assertIs(cfg.actor.compile, False)
             self.assertIs(cfg.actor.use_graphs, False)
             self.assertIs(cfg.learner.compile, False)
             self.assertIs(cfg.learner.cuda_graphs, True)
             self.assertFalse(cfg.learner.replica_device or cfg.learner.pipeline_prepare)
             self.assertEqual(cfg.learner.iteration_samples, 4096 if smoke else 16384)
-            self.assertEqual(cfg.ppo.minibatch, 1024 if smoke else 2048)
+            self.assertEqual(cfg.ppo.minibatch, 1024 if smoke else (4096 if b50 else 2048))
             self.assertEqual(cfg.ppo.micro_batch, cfg.ppo.minibatch)
+            if b50:
+                self.assertEqual((cfg.ppo.lr, cfg.ppo.ema_decay), (1.5e-5, .993))
             self.assertEqual(cfg.learner.confident_keep, 1.)
             self.assertEqual(cfg.learner.acting_weights, "online")
             k = cfg.ppo.kickstart
@@ -270,8 +277,40 @@ class Core(unittest.TestCase):
     def test_empty_fights(self):
         for records in ([], [dict(result="loss", combats=[])]):
             row = summarize(records)
-            self.assertEqual((row["mean_turns"], row["ftk_rate"], row["p90"]), (None, None, {}))
+            self.assertEqual((row["mean_turns"], row["ftk_rate"], row["p90"], row["over_050"]), (None, None, {}, 0))
             json.dumps(row, allow_nan=False)
+        from spire_highroll.highroll import shape_score
+        self.assertAlmostEqual(shape_score(.30, 1.5, .65), (.30/.65)**1.5)
+        self.assertEqual(shape_score(.70, 1.5, .65), 1.0)
+        self.assertGreater(shape_score(.52, 1.5, .65) - shape_score(.30, 1.5, .65), .35)
+        for bad in ((0.0, .65), (-1.0, .65), (1.5, 0.0), (1.5, -0.5)):
+            with self.assertRaises(ValueError):
+                shape_score(.4, *bad)
+        r = np.zeros(1)
+        backfill(r, [Combat(3, "boss", end=0, turn=1, played=15, drawn=19, peak_turn_damage=350, strength=35)],
+                 True, .65, "highroll", 1.5, .65)
+        self.assertLessEqual(r[0], .65)
+        win_sum = summarize([
+            dict(result="win", fun=.52, seed="A", combats=[dict(turn=1, played=9, drawn=12, peak_turn_damage=130, strength=12, block=30)]),
+            dict(result="win", fun=.30, seed="B", combats=[dict(turn=4, played=5, drawn=7, peak_turn_damage=60, strength=4, block=20)]),
+        ])
+        self.assertEqual(win_sum["over_050"], 1)
+        self.assertAlmostEqual(win_sum["fun_mean"], .41)
+        out = []
+        st = RolloutStore(out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
+        st.highroll = dict(alpha=.65, mode="highroll", reward_power=1.5, reward_ref=.65)
+        st.begin_episode(0, [2])
+        st._track(0).telemetry.append(Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER"))
+        st.add_step(0, Facts(MsgType.OBS, 0, Kind.COMBAT, 1, 1, True, .9, 2, False), 0, 0, 0., 0., 0)
+        st.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 1, 1, False, 0., 0, False), combats_won=1)
+        base_out = []
+        st0 = RolloutStore(base_out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
+        st0.begin_episode(0, [2])
+        st0.add_step(0, Facts(MsgType.OBS, 0, Kind.COMBAT, 1, 1, True, .9, 2, False), 0, 0, 0., 0., 0)
+        st0.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 1, 1, False, 0., 0, False), combats_won=1)
+        got_delta = float(out[0].rewards[0] - base_out[0].rewards[0])
+        c_exp = combats([Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER")], True, 1)[0]
+        self.assertAlmostEqual(got_delta, .65 * shape_score(c_exp.score(), 1.5, .65), places=6)
 
     def test_lethal_preview(self):
         from spire.schema import Table, CreatureKind, Verb, ActionCol as A, CreatureCol as C, VarCol as V

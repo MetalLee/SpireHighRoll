@@ -199,11 +199,19 @@ def combats(frames, won, terminal_combats_won=None):
     return result
 
 
-def backfill(rewards, fights, won, alpha, mode="highroll"):
+def shape_score(score, power=1.0, ref=1.0):
+    if not (math.isfinite(power) and power > 0 and math.isfinite(ref) and ref > 0):
+        raise ValueError("reward_power and reward_ref must be finite and positive")
+    if power == 1.0 and ref == 1.0:
+        return score
+    return min(1.0, (max(0.0, score) / ref) ** power)
+
+
+def backfill(rewards, fights, won, alpha, mode="highroll", power=1.0, ref=1.0):
     if won and fights:
         total = sum(c.weight for c in fights)
         for c in fights:
-            rewards[c.end] += alpha*c.weight*c.score(mode)/total
+            rewards[c.end] += alpha*c.weight*shape_score(c.score(mode), power, ref)/total
 
 
 def diagnostics(values, vmin=-0.5, vmax=2.5):

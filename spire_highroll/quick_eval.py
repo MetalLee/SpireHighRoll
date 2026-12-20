@@ -32,11 +32,15 @@ def wilson(wins, n):
 
 def summarize(records):
     fights = [c for r in records for c in r["combats"]]
-    wins = sum(r["result"] == "win" for r in records)
+    win_funs = [r["fun"] for r in records if r["result"] == "win"]
+    wins = len(win_funs)
     n = len(records)
     return dict(wins=wins, n=n, win_rate=wins/n if n else None, wilson95=wilson(wins, n) if n else None,
                 mean_turns=float(np.mean([c["turn"] for c in fights])) if fights else None,
                 ftk_rate=float(np.mean([c["turn"] == 1 for c in fights])) if fights else None,
+                fun_mean=float(np.mean(win_funs)) if win_funs else None,
+                fun_p90=float(np.percentile(win_funs, 90)) if win_funs else None,
+                over_050=sum(f >= .50 for f in win_funs),
                 p90={k: float(np.percentile([c[k] for c in fights], 90))
                      for k in ("played", "drawn", "peak_turn_damage", "strength", "block")} if fights else {},
                 top5_fun_seeds=sorted([(r["seed"], r["fun"]) for r in records if r["result"] == "win"],

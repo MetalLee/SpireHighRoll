@@ -12,7 +12,7 @@ from spire.schema import Kind, reset_flags_for
 BASE = "models/IRONCLAD-S49-v41954-ema.pt"
 SHA256 = "7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686"
 PRESETS = {"smoke": (.40, .02), "balanced": (.40, .02), "aggressive": (.60, .01),
-           "fast_kill": (.25, .02)}
+           "fast_kill": (.25, .02), "break50": (.65, .012)}
 
 
 def flags(t):
@@ -26,26 +26,31 @@ def config(preset="balanced"):
     from spire.tokenize import TokenizerConfig
     alpha, pi = PRESETS[preset]
     smoke = preset == "smoke"
-    name = "smoke" if smoke else "highroll"
+    break50 = preset == "break50"
+    name = "smoke" if smoke else ("break50" if break50 else "highroll")
     path = Path(train.__file__).parents[1]/"configs/runs/S49-ironclad-19m-kick-v01140.json"
     d = json.loads(path.read_text("utf8"))
     d.update(run_name=name, run_start=0, highroll=dict(
         mode="fast_kill_only" if preset == "fast_kill" else "highroll", alpha=alpha,
-        critic_warmup_updates=3 if smoke else 10, sync_on_finish=True,
+        reward_power=1.5 if break50 else 1.0, reward_ref=.65 if break50 else 1.0,
+        critic_warmup_updates=3 if smoke else (15 if break50 else 10), sync_on_finish=True,
         sync_dir=f"/content/drive/MyDrive/SpireHighRoll/checkpoints/{name}"))
     d["model"].update(public_inputs_v2=True, plan_slots=1)
     d["tokenizer"].update(public_inputs_v2=True, removal_ratings="configs/removal-ratings.json")
     d["actor"].update(actors=1, devices=["cuda:0"], min_group=16, compile=False, use_graphs=False,
                       reset_flags=flags(train.build(TokenizerConfig, d["tokenizer"])))
-    d["hosts"].update(envs_per_actor=16, real_config="configs/hosts/linux_lowmem.toml")
+    d["hosts"].update(envs_per_actor=24 if break50 else 16, real_config="configs/hosts/linux_lowmem.toml")
     d["rollout"].update(max_pending_steps=4096)
     d["learner"].update(device="cuda:0", replica_device=None, pipeline_prepare=False,
                         compile=False, cuda_graphs=True,
                         acting_weights="online", confident_keep=1., checkpoint_interval_s=900.,
                         iteration_samples=4096 if smoke else 16384)
-    batch = 1024 if smoke else 2048
-    d["ppo"].update(minibatch=batch, micro_batch=batch, kickstart=dict(
+    batch = 1024 if smoke else (4096 if break50 else 2048)
+    ppo_updates = dict(minibatch=batch, micro_batch=batch, kickstart=dict(
         teacher=BASE, pi_coef=pi, v_coef=0., phase=1, fade_updates=1, smooth=[]))
+    if break50:
+        ppo_updates.update(lr=1.5e-5, ema_decay=.993)
+    d["ppo"].update(ppo_updates)
     return d
 
 
@@ -56,7 +61,7 @@ class CriticWarmupManager:
         head = model.val_dist if model.val_dist is not None else model.value_head
         self.params = list(head.parameters()) + list(model.aux_head.parameters())
         self.fused = self.params[0].is_cuda and hasattr(torch, "_fused_adamw_")
-        self.warmup_opt = torch.optim.AdamW(self.params, lr=cfg.lr, betas=cfg.betas,
+        self.warmup_opt = torch.optim.AdamW(self.params, lr=max(cfg.lr, 3e-5), betas=cfg.betas,
                                            weight_decay=cfg.weight_decay, eps=cfg.adam_eps,
                                            fused=self.fused)
 

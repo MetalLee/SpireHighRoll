@@ -182,7 +182,7 @@ index 39f343b..42615cf 100644
          self.version, self.updates, self.samples_seen = int(c["version"]), int(c["updates"]), int(c["samples_seen"])
          self._updates_offset = self.updates - self.version
 diff --git a/py/spire/rollout.py b/py/spire/rollout.py
-index 64e655c..4c63055 100644
+index 64e655c..e51a527 100644
 --- a/py/spire/rollout.py
 +++ b/py/spire/rollout.py
 @@ -222,6 +222,7 @@ class RolloutStats:
@@ -226,7 +226,7 @@ index 64e655c..4c63055 100644
                      bootstrap_sample: Any = None, bootstrap_c: NDArray[np.float32] | None = None) -> Outcome:
          """Close the episode with its TERMINAL frame; releases (WIN / LOSS / TRUNCATED) or drops
          (ABORTED / overflow).
-@@ -670,6 +675,12 @@ class RolloutStore:
+@@ -670,6 +675,13 @@ class RolloutStore:
              self._drop(env_id, "aborted")
              return Outcome.ABORTED
          targets = episode_targets([*tr.facts, terminal], self.rooms, self.reward_cfg)
@@ -235,11 +235,12 @@ index 64e655c..4c63055 100644
 +            from spire_highroll.highroll import backfill, combats
 +            assert len(tr.telemetry) == len(targets.rewards)
 +            backfill(targets.rewards, combats(tr.telemetry, True, combats_won), True,
-+                     self.highroll["alpha"], self.highroll["mode"])
++                     self.highroll["alpha"], self.highroll["mode"],
++                     self.highroll.get("reward_power", 1.0), self.highroll.get("reward_ref", 1.0))
          if tr.scout:  # nothing to release: counted in scout_stats
              del self._tracks[env_id]
              if targets.outcome.dropped:
-@@ -783,6 +794,9 @@ class RolloutStore:
+@@ -783,6 +795,9 @@ class RolloutStore:
          del tr.pending[:n_segments]
  
      def _force_release(self, tr: _Track) -> None:
@@ -250,7 +251,7 @@ index 64e655c..4c63055 100644
          self._release(tr, episode_targets(tr.facts, self.rooms, self.reward_cfg), len(tr.pending))
          tr.stats.forced_releases += 1
 diff --git a/py/spire/train.py b/py/spire/train.py
-index b026238..926aa8c 100644
+index b026238..19edaba 100644
 --- a/py/spire/train.py
 +++ b/py/spire/train.py
 @@ -349,6 +349,7 @@ class TrainConfig:
@@ -261,17 +262,19 @@ index b026238..926aa8c 100644
      run_start: int = 0  # set by the supervisor: number of starts of this run (1 = fresh); seeds the episode streams
      resume_from: str = ""  # --resume-from: checkpoint to resume from instead of ckpt/latest.pt (e.g. a crash-*.pt)
      migrate_public_history: bool = False  # one-time CLI migration; never persisted as a resume default
-@@ -418,6 +419,9 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
+@@ -418,6 +419,11 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
      raw = tomllib.loads(p.read_text(encoding="utf-8")) if p.suffix == ".toml" else json.loads(p.read_text("utf-8"))
      raw.update({k: v for k, v in overrides.items() if v is not None})
      cfg = build(TrainConfig, raw)
 +    if cfg.highroll:
 +        assert not cfg.practice.enabled and not cfg.constructed.enabled and cfg.ppo.critic is None
 +        assert cfg.highroll["critic_warmup_updates"] >= 0
++        from spire_highroll.highroll import shape_score
++        shape_score(0.5, cfg.highroll.get("reward_power", 1.0), cfg.highroll.get("reward_ref", 1.0))
      check_forecast_flags(cfg)
      check_practice(cfg)
      check_constructed(cfg)
-@@ -1296,6 +1300,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
+@@ -1296,6 +1302,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                               critic_k=crit_cfg.draw_k if critic and crit_cfg is not None else 0,
                               record_prog=cfg.ppo.shaping_fade_updates > 0 and cfg.ppo.shaping_end_scale != 1.0,
                               barrier=barrier)
@@ -279,7 +282,7 @@ index b026238..926aa8c 100644
          # the seed stream includes the run's start count: a resumed run never replays the episodes of an earlier
          # start (py-review 5.6)
          excluded_seeds = panel_seeds() | eval_panel_seeds(cfg)
-@@ -1444,6 +1449,10 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
+@@ -1444,6 +1451,10 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
  def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
                    stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any]) -> None:
      cfg = build(TrainConfig, cfg_d)
@@ -290,7 +293,7 @@ index b026238..926aa8c 100644
      check_pipeline(cfg)
      check_dual(cfg)
      check_acting(cfg)
-@@ -1489,10 +1498,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
+@@ -1489,10 +1500,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                        rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
                                       cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
                        plan_k=plan_lib.k if plan_lib is not None else 0)
@@ -306,7 +309,7 @@ index b026238..926aa8c 100644
      if cfg.migrate_public_history:
          assert resume and src.is_file(), "public-history migration requires an existing resume checkpoint"
      if cfg.migrate_seat_symmetry:
-@@ -1523,7 +1533,7 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
+@@ -1523,7 +1535,7 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
          assert resume and src.is_file(), "crystal_mech migration requires an existing resume checkpoint"
      if cfg.migrate_class_deck_mech:
          assert resume and src.is_file(), "class_deck_mech migration requires an existing resume checkpoint"
@@ -315,7 +318,7 @@ index b026238..926aa8c 100644
          ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
                                  migrate_public_history=cfg.migrate_public_history,
                                  migrate_seat_symmetry=cfg.migrate_seat_symmetry,
-@@ -1854,6 +1864,7 @@ class Aggregator:
+@@ -1854,6 +1866,7 @@ class Aggregator:
          self._t_emit = time.monotonic()
          self.last_learner: dict[str, Any] = {}
          self.learner_done = False
@@ -323,7 +326,7 @@ index b026238..926aa8c 100644
          self.learner_error: dict[str, Any] | None = None
          self.sampling: dict[str, Any] = {}
          self.last_eval: dict[str, Any] = {}
-@@ -1923,6 +1934,11 @@ class Aggregator:
+@@ -1923,6 +1936,11 @@ class Aggregator:
          elif kind == "checkpoint":
              self.metrics.emit("checkpoint", **payload)
              self.write_state()
@@ -335,7 +338,7 @@ index b026238..926aa8c 100644
          elif kind == "learner_done":
              self.learner_done = True
          elif kind == "learner_ready":
-@@ -2299,7 +2315,8 @@ def _latest_per_slot(reps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+@@ -2299,7 +2317,8 @@ def _latest_per_slot(reps: list[dict[str, Any]]) -> list[dict[str, Any]]:
  
  
  def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
@@ -345,7 +348,7 @@ index b026238..926aa8c 100644
              "behavior_kl_before_update", "behavior_importance_p99", "behavior_importance_max",
              "gae_cut_segments", "gae_joined_cuts",
              "entropy", "entropy_norm", "entropy_base", "entropy_base_norm",
-@@ -2432,6 +2449,12 @@ class Supervisor:
+@@ -2432,6 +2451,12 @@ class Supervisor:
              gpu.stop()
          self.agg.maybe_emit(force=True)
          self.agg.write_state()
@@ -358,7 +361,7 @@ index b026238..926aa8c 100644
          if code != 0:
              self._write_failure(code)
          self.metrics.emit("event", what="stop", reason=self.stop_reason, code=code)
-@@ -2778,8 +2801,15 @@ def main(argv: list[str] | None = None) -> int:
+@@ -2778,8 +2803,15 @@ def main(argv: list[str] | None = None) -> int:
                      help="with --migrate-seat-symmetry: discard all Adam moments and steps")
      ap.add_argument("--duration", type=float, default=None, help="override duration_s")
      ap.add_argument("--max-updates", type=int, default=None, help="override max_updates")
