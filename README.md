@@ -34,7 +34,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not generate the depot file list.' }
 
 ## 2 · Colab A100
 
-在 [Colab 打开四格 Notebook](https://colab.research.google.com/github/MetalLee/SpireHighRoll/blob/main/notebooks/SpireHighRoll_Colab_A100.ipynb)，优先选择 A100。也允许 H100，首次训练只在 A100 40GB 上验证过。CLI 申请返回 503 时可以尝试网页连接，连接前先检查已有实例，避免重复计费。网页显示已连接后仍需执行代码。若 CLI 已在同一实例启动训练，请勿重复运行。
+在 [Colab 打开四格 Notebook](https://colab.research.google.com/github/MetalLee/SpireHighRoll/blob/main/notebooks/SpireHighRoll_Colab_A100.ipynb)，支持 L4（24GB）、A100 或 H100（训练主要受 CPU 游戏宿主机限制，L4 性价比最高且显存充裕）。CLI 申请返回 503 时可以尝试网页连接，连接前先检查已有实例，避免重复计费。网页显示已连接后仍需执行代码。若 CLI 已在同一实例启动训练，请勿重复运行。
 
 第一格已预填仓库地址。如果已有 `/content/SpireHighRoll` 且工作区干净并跟踪远端分支，会自动 `git pull --ff-only` 同步最新代码；否则沿用本地副本。要使用新提交，请等当前训练完成并确认 Drive 已同步，再重跑第 1 格或打开最新 Notebook。续训时运行第 1 格和第 3 格即可。
 

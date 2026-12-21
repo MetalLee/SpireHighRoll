@@ -671,7 +671,7 @@ class Core(unittest.TestCase):
             ast.parse("".join(cell["source"]))
         build = "".join(cells[0]["source"])
         self.assertIn("https://github.com/MetalLee/SpireHighRoll.git", build)
-        self.assertIn('("A100", "H100")', build)
+        self.assertIn('("L4", "A100", "H100")', build)
         self.assertIn("env={**os.environ, **dotnet_env}", build)
         self.assertLess(build.index("assets.is_file()"), build.index("dotnet-install.sh"))
         self.assertLess(build.index("dotnet-install.sh"), build.index("dotnet_env = configure_dotnet()"))
