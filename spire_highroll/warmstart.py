@@ -12,7 +12,7 @@ from spire.schema import Kind, reset_flags_for
 BASE = "models/IRONCLAD-S49-v41954-ema.pt"
 SHA256 = "7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686"
 PRESETS = {"smoke": (.40, .02), "balanced": (.40, .02), "aggressive": (.60, .01),
-           "fast_kill": (.25, .02), "break50": (.60, .012)}
+           "fast_kill": (.25, .02), "break50": (.60, .012), "combo": (.90, .004)}
 
 
 def flags(t):
@@ -27,14 +27,20 @@ def config(preset="balanced"):
     alpha, pi = PRESETS[preset]
     smoke = preset == "smoke"
     break50 = preset == "break50"
-    name = "smoke" if smoke else ("break50" if break50 else "highroll")
+    combo = preset == "combo"
+    tuned = break50 or combo
+    name = preset if preset in ("smoke", "break50", "combo") else "highroll"
+    mode = "fast_kill_only" if preset == "fast_kill" else ("combo" if combo else "highroll")
     path = Path(train.__file__).parents[1]/"configs/runs/S49-ironclad-19m-kick-v01140.json"
     d = json.loads(path.read_text("utf8"))
     d.update(run_name=name, run_start=0, highroll=dict(
-        mode="fast_kill_only" if preset == "fast_kill" else "highroll", alpha=alpha,
-        reward_power=1.5 if break50 else 1.0, reward_ref=.65 if break50 else 1.0,
-        critic_warmup_updates=3 if smoke else (15 if break50 else 10), sync_on_finish=True,
+        mode=mode, alpha=alpha,
+        reward_power=1.6 if combo else (1.5 if break50 else 1.0),
+        reward_ref=.90 if combo else (.65 if break50 else 1.0),
+        critic_warmup_updates=3 if smoke else (15 if tuned else 10), sync_on_finish=True,
         sync_dir=f"/content/drive/MyDrive/SpireHighRoll/checkpoints/{name}"))
+    if combo:
+        d["rewards"].update(win=.40, hp_coef=.03)
     d["model"].update(public_inputs_v2=True, plan_slots=1)
     d["tokenizer"].update(public_inputs_v2=True, removal_ratings="configs/removal-ratings.json")
     d["actor"].update(actors=1, devices=["cuda:0"], min_group=16, compile=False, use_graphs=False,
@@ -43,13 +49,13 @@ def config(preset="balanced"):
     d["rollout"].update(max_pending_steps=4096)
     d["learner"].update(device="cuda:0", replica_device=None, pipeline_prepare=False,
                         compile=False, cuda_graphs=True,
-                        acting_weights="online", confident_keep=1., checkpoint_interval_s=900.,
+                        acting_weights="online", confident_keep=1., checkpoint_interval_s=900. if smoke else 300.,
                         iteration_samples=4096 if smoke else 16384)
-    batch = 1024 if smoke else (4096 if break50 else 2048)
+    batch = 1024 if smoke else (4096 if tuned else 2048)
     ppo_updates = dict(minibatch=batch, micro_batch=batch, kickstart=dict(
         teacher=BASE, pi_coef=pi, v_coef=0., phase=1, fade_updates=1, smooth=[]))
-    if break50:
-        ppo_updates.update(lr=1.5e-5, ema_decay=.993)
+    if tuned:
+        ppo_updates.update(lr=1.5e-5, ema_decay=.990 if combo else .993)
     d["ppo"].update(ppo_updates)
     return d
 

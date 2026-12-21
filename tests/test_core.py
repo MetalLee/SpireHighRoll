@@ -57,7 +57,7 @@ class Core(unittest.TestCase):
     def test_presets(self):
         for preset, alpha, pi in [("smoke", .4, .02), ("balanced", .4, .02),
                                   ("aggressive", .6, .01), ("fast_kill", .25, .02),
-                                  ("break50", .60, .012)]:
+                                  ("break50", .60, .012), ("combo", .90, .004)]:
             raw = config(preset)
             path = TMP/(preset+".json")
             path.write_text(json.dumps(raw))
@@ -65,14 +65,18 @@ class Core(unittest.TestCase):
             self.assertEqual(train.build(train.TrainConfig, train.config_dict(cfg)).highroll, cfg.highroll)
             smoke = preset == "smoke"
             b50 = preset == "break50"
-            name = "smoke" if smoke else ("break50" if b50 else "highroll")
+            combo = preset == "combo"
+            tuned = b50 or combo
+            name = preset if preset in ("smoke", "break50", "combo") else "highroll"
             self.assertEqual(cfg.run_name, name)
             self.assertEqual(cfg.highroll["sync_dir"], "/content/drive/MyDrive/SpireHighRoll/checkpoints/"+name)
-            self.assertEqual(cfg.highroll["critic_warmup_updates"], 3 if smoke else (15 if b50 else 10))
+            self.assertEqual(cfg.highroll["critic_warmup_updates"], 3 if smoke else (15 if tuned else 10))
             self.assertEqual(cfg.highroll["alpha"], alpha)
-            self.assertEqual(cfg.highroll["reward_power"], 1.5 if b50 else 1.0)
-            self.assertEqual(cfg.highroll["reward_ref"], .65 if b50 else 1.0)
-            self.assertEqual(cfg.highroll["mode"], "fast_kill_only" if preset == "fast_kill" else "highroll")
+            self.assertEqual(cfg.highroll["reward_power"], 1.6 if combo else (1.5 if b50 else 1.0))
+            self.assertEqual(cfg.highroll["reward_ref"], .90 if combo else (.65 if b50 else 1.0))
+            self.assertEqual(cfg.highroll["mode"],
+                             "fast_kill_only" if preset == "fast_kill" else ("combo" if combo else "highroll"))
+            self.assertEqual((cfg.rewards.win, cfg.rewards.hp_coef), (.40, .03) if combo else (1.0, .1))
             self.assertEqual(cfg.actor.reset_flags, 15131)
             self.assertEqual((cfg.actor.actors, cfg.actor.devices, cfg.hosts.envs_per_actor),
                              (1, ("cuda:0",), 24 if b50 else 16))
@@ -81,11 +85,12 @@ class Core(unittest.TestCase):
             self.assertIs(cfg.learner.compile, False)
             self.assertIs(cfg.learner.cuda_graphs, True)
             self.assertFalse(cfg.learner.replica_device or cfg.learner.pipeline_prepare)
+            self.assertEqual(cfg.learner.checkpoint_interval_s, 900. if smoke else 300.)
             self.assertEqual(cfg.learner.iteration_samples, 4096 if smoke else 16384)
-            self.assertEqual(cfg.ppo.minibatch, 1024 if smoke else (4096 if b50 else 2048))
+            self.assertEqual(cfg.ppo.minibatch, 1024 if smoke else (4096 if tuned else 2048))
             self.assertEqual(cfg.ppo.micro_batch, cfg.ppo.minibatch)
-            if b50:
-                self.assertEqual((cfg.ppo.lr, cfg.ppo.ema_decay), (1.5e-5, .993))
+            if tuned:
+                self.assertEqual((cfg.ppo.lr, cfg.ppo.ema_decay), (1.5e-5, .990 if combo else .993))
             self.assertEqual(cfg.learner.confident_keep, 1.)
             self.assertEqual(cfg.learner.acting_weights, "online")
             k = cfg.ppo.kickstart
@@ -196,17 +201,19 @@ class Core(unittest.TestCase):
                 train._learner_loop(raw, [], None, None, True, None, None, {})
 
     def test_highroll_guards(self):
-        for invalid in ("practice", "constructed", "critic", "warmup"):
+        for invalid in ("practice", "constructed", "critic", "warmup", "mode"):
             raw = config("smoke")
             if invalid == "warmup":
                 raw["highroll"]["critic_warmup_updates"] = -1
             elif invalid == "critic":
                 raw["ppo"]["critic"] = {}
+            elif invalid == "mode":
+                raw["highroll"]["mode"] = "comob"
             else:
                 raw[invalid] = {"actors": 1}
             path = TMP/"bad.json"
             path.write_text(json.dumps(raw))
-            with self.assertRaises(AssertionError):
+            with self.assertRaises((AssertionError, ValueError)):
                 train.load_config(path)
 
     def test_train_cli(self):
@@ -235,9 +242,17 @@ class Core(unittest.TestCase):
         self.assertEqual(speed(2, "elite"), .85)
         c = Combat(1, "normal", played=15, drawn=19, strength=35, peak_turn_damage=120)
         self.assertAlmostEqual(c.score(), 1.)
+        self.assertAlmostEqual(c.score("combo"), 1.)
         self.assertEqual(c.score("fast_kill_only"), 1.)
         self.assertLess(replace(c, turn=11).score(), replace(c, turn=4).score())
+        self.assertLess(replace(c, turn=11).score("combo"), replace(c, turn=4).score("combo"))
         self.assertAlmostEqual(replace(c, redundant=1).score(), .55)
+        self.assertAlmostEqual(replace(c, redundant=1).score("combo"), .35)
+        base_turn = Combat(1, "normal", turn=2, played=3, drawn=5)
+        self.assertAlmostEqual(base_turn.score("combo"), .20*speed(2, "normal"))
+        self.assertGreater(replace(base_turn, played=4, drawn=6).score("combo"), base_turn.score("combo"))
+        with self.assertRaises(ValueError):
+            c.score("unknown")
 
     def test_damage_and_value(self):
         a = Snapshot(1, 1, [(0, 1, 100)], resources=(30, 60, 9), play="STRIKE", lethal=True)
@@ -246,6 +261,12 @@ class Core(unittest.TestCase):
         d = replace(c, turn=2)
         fight = combats([a, b, c, d], True)[0]
         self.assertEqual((fight.peak_turn_damage, fight.redundant), (60, 1))
+        boss_a = replace(a, turn=2, room="boss", enemies=[(0, 1, 10)], play="", played=3, drawn=5)
+        boss_b = replace(b, turn=3, room="boss", enemies=[(0, 1, 10)], play="OTHER", played=4, drawn=5)
+        end_turn_stall = combats([boss_a, boss_b], True)[0]
+        boss_kill = combats([replace(boss_a, play="STRIKE", lethal=False)], True)[0]
+        self.assertEqual((end_turn_stall.played, end_turn_stall.redundant), (5, 1))
+        self.assertLess(end_turn_stall.score("combo"), boss_kill.score("combo"))
         v = Vocab.load(UP/"host/vocab/vocab.json")
         self.assertEqual(len(VALUE_CARDS), 7)
         self.assertEqual(set(_vocab_cache(v).cards.values()), VALUE_CARDS)
@@ -277,7 +298,8 @@ class Core(unittest.TestCase):
     def test_empty_fights(self):
         for records in ([], [dict(result="loss", combats=[])]):
             row = summarize(records)
-            self.assertEqual((row["mean_turns"], row["ftk_rate"], row["p90"], row["over_050"]), (None, None, {}, 0))
+            self.assertEqual((row["mean_turns"], row["ftk_rate"], row["p90"], row["over_050"],
+                              row["act3_fun_mean"], row["peak_combat_fun"]), (None, None, {}, 0, None, None))
             json.dumps(row, allow_nan=False)
         from spire_highroll.highroll import shape_score
         self.assertAlmostEqual(shape_score(.30, 1.5, .65), (.30/.65)**1.5)
@@ -291,29 +313,86 @@ class Core(unittest.TestCase):
                  True, .60, "highroll", 1.5, .65)
         self.assertLessEqual(r[0], .60)
         win_sum = summarize([
-            dict(result="win", fun=.52, seed="A", combats=[dict(turn=1, played=9, drawn=12, peak_turn_damage=130, strength=12, block=30)]),
-            dict(result="win", fun=.30, seed="B", combats=[dict(turn=4, played=5, drawn=7, peak_turn_damage=60, strength=4, block=20)]),
+            dict(result="win", fun=.52, seed="A", combats=[
+                dict(act=1, turn=1, played=9, drawn=12, peak_turn_damage=130, strength=12, block=30, score=.40),
+                dict(act=3, turn=2, played=11, drawn=14, peak_turn_damage=180, strength=16, block=20, score=.64),
+            ]),
+            dict(result="win", fun=.30, seed="B", combats=[
+                dict(act=3, turn=4, played=5, drawn=7, peak_turn_damage=60, strength=4, block=20, score=.36),
+            ]),
         ])
         self.assertEqual(win_sum["over_050"], 1)
         self.assertAlmostEqual(win_sum["fun_mean"], .41)
-        out = []
-        st = RolloutStore(out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
-        st.highroll = dict(alpha=.60, mode="highroll", reward_power=1.5, reward_ref=.65)
-        st.begin_episode(0, [2])
-        st._track(0).telemetry.append(Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER"))
-        st.add_step(0, Facts(MsgType.OBS, 0, Kind.COMBAT, 1, 1, True, .9, 2, False), 0, 0, 0., 0., 0)
-        st.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 1, 1, False, 0., 0, False), combats_won=1)
-        base_out = []
-        st0 = RolloutStore(base_out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
-        st0.begin_episode(0, [2])
-        st0.add_step(0, Facts(MsgType.OBS, 0, Kind.COMBAT, 1, 1, True, .9, 2, False), 0, 0, 0., 0., 0)
-        st0.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 1, 1, False, 0., 0, False), combats_won=1)
-        got_delta = float(out[0].rewards[0] - base_out[0].rewards[0])
-        c_exp = combats([Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER")], True, 1)[0]
-        self.assertAlmostEqual(got_delta, .60 * shape_score(c_exp.score(), 1.5, .65), places=6)
+        self.assertAlmostEqual(win_sum["act3_fun_mean"], .50)
+        self.assertAlmostEqual(win_sum["peak_combat_fun"], .64)
+        for mode, alpha, power, ref in (("highroll", .60, 1.5, .65), ("combo", .90, 1.6, .90)):
+            out = []
+            st = RolloutStore(out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
+            st.highroll = dict(alpha=alpha, mode=mode, reward_power=power, reward_ref=ref)
+            st.begin_episode(0, [2])
+            st._track(0).telemetry.append(Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER"))
+            st.add_step(0, Facts(MsgType.OBS, 0, Kind.COMBAT, 1, 1, True, .9, 2, False), 0, 0, 0., 0., 0)
+            st.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 1, 1, False, 0., 0, False), combats_won=1)
+            base_out = []
+            st0 = RolloutStore(base_out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
+            st0.begin_episode(0, [2])
+            st0.add_step(0, Facts(MsgType.OBS, 0, Kind.COMBAT, 1, 1, True, .9, 2, False), 0, 0, 0., 0., 0)
+            st0.end_episode(0, Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 1, 1, False, 0., 0, False), combats_won=1)
+            got_delta = float(out[0].rewards[0] - base_out[0].rewards[0])
+            c_exp = combats([Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER")], True, 1)[0]
+            self.assertAlmostEqual(got_delta, alpha * shape_score(c_exp.score(mode), power, ref), places=6)
+
+    def test_combo_hl_gauss_margin(self):
+        cfg = train.build(train.TrainConfig, config("combo"))
+        rooms = RoomIds(2, 3)
+        for v_init in (1.5, 1.8, 2.0):
+            out, base_out = [], []
+            st = RolloutStore(out.append, rooms, rewards=cfg.rewards,
+                              config=RolloutConfig(segment_len=256, max_pending_steps=4096))
+            st0 = RolloutStore(base_out.append, rooms, rewards=cfg.rewards,
+                               config=RolloutConfig(segment_len=256, max_pending_steps=4096))
+            st.highroll = cfg.highroll
+            st.begin_episode(0, [2])
+            st0.begin_episode(0, [2])
+            tr = st._track(0)
+            elites = bosses = won = 0
+            for f_idx in range(1, 52):
+                m = Facts(MsgType.OBS, 0, Kind.MAP, f_idx, 1, False, .9, 3, False, elites, bosses)
+                tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won))
+                st.add_step(0, m, 0, 0, 0., v_init, 0)
+                st0.add_step(0, m, 0, 0, 0., v_init, 0)
+                is_boss = f_idx in (17, 34, 50, 51)
+                is_elite = f_idx in (6, 12, 22, 28, 39, 45)
+                if is_boss or is_elite or (f_idx % 2 == 1 and f_idx < 50):
+                    room = 3 if is_boss else (2 if is_elite else 1)
+                    act = 1 if f_idx <= 17 else (2 if f_idx <= 34 else 3)
+                    rname = "boss" if is_boss else ("elite" if is_elite else "normal")
+                    c_fact = Facts(MsgType.OBS, 0, Kind.COMBAT, f_idx, room, True, .85, 5, False, elites, bosses)
+                    tr.telemetry.append(Snapshot(f_idx, 1, [(0, 1, 400)], act=act, room=rname,
+                                                 played=15, drawn=19, strength=35, play="OTHER", combats_won=won))
+                    st.add_step(0, c_fact, 0, 0, 0., v_init, 0)
+                    st0.add_step(0, c_fact, 0, 0, 0., v_init, 0)
+                    if is_elite:
+                        elites += 1
+                    if is_boss:
+                        bosses += 1
+                    won += 1
+                    post = Facts(MsgType.OBS, 0, Kind.MAP, f_idx, 1, False, .85, 3, False, elites, bosses)
+                    tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won))
+                    st.add_step(0, post, 0, 0, 0., v_init, 0)
+                    st0.add_step(0, post, 0, 0, 0., v_init, 0)
+            term = Facts(MsgType.TERMINAL, Result.WIN, Kind.NONE, 51, 3, False, 0., 0, False, elites, bosses)
+            st.end_episode(0, term, combats_won=won)
+            st0.end_episode(0, term, combats_won=won)
+            bonus = float(np.concatenate([s.rewards for s in out]).sum() - np.concatenate([s.rewards for s in base_out]).sum())
+            self.assertAlmostEqual(bonus, cfg.highroll["alpha"], places=5)
+            _, ret = gae(out, cfg.ppo.gae)
+            stats = diagnostics(ret, cfg.model.value_vmin, cfg.model.value_vmax)
+            self.assertEqual(stats["value_target_clip_rate"], 0.)
+            self.assertLess(stats["value_target_max"], cfg.model.value_vmax)
 
     def test_lethal_preview(self):
-        from spire.schema import Table, CreatureKind, Verb, ActionCol as A, CreatureCol as C, VarCol as V
+        from spire.schema import Table, CreatureKind, Verb, G, ActionCol as A, CreatureCol as C, SeatCol as S, VarCol as V
         from spire_highroll.highroll import is_single_action_lethal_ready
         from types import SimpleNamespace
         v = Vocab.load(UP/"host/vocab/vocab.json")
@@ -323,9 +402,17 @@ class Core(unittest.TestCase):
         preview[[V.OWNER_TABLE, V.VAR_ID, V.SHOWN]] = [Table.CARDS, v.id("var_name", "Damage"), 13]
         action = np.zeros(len(A), dtype=int)
         action[A.VERB] = Verb.PLAY_CARD
-        tables = {Table.CREATURES: [foe], Table.POWERS: [], Table.VARS: [preview]}
-        f = SimpleNamespace(table=tables.__getitem__, actions=[action])
+        end_turn = np.zeros(len(A), dtype=int)
+        end_turn[A.VERB] = Verb.END_TURN
+        seat = np.zeros(len(S), dtype=int)
+        seat[[S.TURN_NUMBER, S.CARDS_PLAYED_TURN, S.CARDS_DRAWN_TURN, S.HP, S.MAX_HP]] = [2, 3, 5, 50, 80]
+        gvals = np.zeros(len(G), dtype=int)
+        gvals[[G.IN_COMBAT, G.TOTAL_FLOOR, G.ACT_INDEX]] = [1, 17, 0]
+        tables = {Table.CREATURES: [foe], Table.POWERS: [], Table.VARS: [preview], Table.SEATS: [seat], Table.CARDS: []}
+        f = SimpleNamespace(table=tables.__getitem__, actions=[action, end_turn], gvals=gvals)
         self.assertTrue(is_single_action_lethal_ready(f, v))
+        self.assertTrue(snapshot(f, 1, v).lethal)
+        self.assertEqual(snapshot(f, 1, v).play, "")
         self.assertFalse(is_single_action_lethal_ready(f, v, [0]))
         preview[V.SHOWN] = 12
         self.assertFalse(is_single_action_lethal_ready(f, v))

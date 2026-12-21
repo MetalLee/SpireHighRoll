@@ -33,6 +33,9 @@ def wilson(wins, n):
 def summarize(records):
     fights = [c for r in records for c in r["combats"]]
     win_funs = [r["fun"] for r in records if r["result"] == "win"]
+    win_fights = [c for r in records if r["result"] == "win" for c in r["combats"]]
+    act3_scores = [c["score"] for c in win_fights if c.get("act") == 3 and "score" in c]
+    win_scores = [c["score"] for c in win_fights if "score" in c]
     wins = len(win_funs)
     n = len(records)
     return dict(wins=wins, n=n, win_rate=wins/n if n else None, wilson95=wilson(wins, n) if n else None,
@@ -40,6 +43,8 @@ def summarize(records):
                 ftk_rate=float(np.mean([c["turn"] == 1 for c in fights])) if fights else None,
                 fun_mean=float(np.mean(win_funs)) if win_funs else None,
                 fun_p90=float(np.percentile(win_funs, 90)) if win_funs else None,
+                act3_fun_mean=float(np.mean(act3_scores)) if act3_scores else None,
+                peak_combat_fun=float(max(win_scores)) if win_scores else None,
                 over_050=sum(f >= .50 for f in win_funs),
                 p90={k: float(np.percentile([c[k] for c in fights], 90))
                      for k in ("played", "drawn", "peak_turn_damage", "strength", "block")} if fights else {},
@@ -62,7 +67,7 @@ def run(panel, tag, model, tok, cfg):
         win = record["result"] == "win"
         fights = combats(frames, win, record.get("combats_won"))
         score = sum(c.score()*c.weight for c in fights)/sum(c.weight for c in fights) if fights else 0.
-        return dict(fun=score, combats=[dict(asdict(c), won=True) for c in fights])
+        return dict(fun=score, combats=[dict(asdict(c), won=True, score=c.score()) for c in fights])
 
     hosts = make_hosts(cfg.hosts, cfg.hosts.envs_per_actor, seed=0, log_dir=cfg.run_dir/"eval-logs", name=tag)
     try:

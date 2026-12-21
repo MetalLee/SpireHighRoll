@@ -60,14 +60,18 @@ class Combat:
         s = speed(self.turn, self.room)
         if mode == "fast_kill_only":
             return s
-        if mode != "highroll":
+        if mode not in ("highroll", "combo"):
             raise ValueError(mode)
         guard = 1/(1+max(0, self.turn-ROOMS[self.room][2])/3)
-        combo = .7*scaled(self.played, 5, 10) + .3*scaled(self.drawn, 7, 12)
         base, cap = [(30, 90), (55, 160), (80, 260)][self.act-1]
         burst = scaled(self.peak_turn_damage, base*(1.2 if self.room == "boss" else 1), cap)
         scale = max(scaled(self.strength, 7, 28), scaled(self.block, 39, 161))
-        raw = .35*s + guard*(.25*burst + (self.redundant == 0)*(.25*combo+.15*scale))
+        if mode == "combo":
+            combo = .65*scaled(self.played, 3, 12) + .35*scaled(self.drawn, 5, 14)
+            raw = .20*s + guard*(.20*burst + (self.redundant == 0)*(.45*combo+.15*scale))
+        else:
+            combo = .7*scaled(self.played, 5, 10) + .3*scaled(self.drawn, 7, 12)
+            raw = .35*s + guard*(.25*burst + (self.redundant == 0)*(.25*combo+.15*scale))
         return min(1., max(0., raw-.05*min(3, self.redundant)))
 
 
@@ -133,7 +137,7 @@ def snapshot(frame, action, vocab, banned=()):
     if a[A.VERB] == Verb.PLAY_CARD:
         card = frame.table(Table.CARDS)[a[A.SRC_ROW]]
         play = ids.cards.get(int(card[CardCol.CARD_ID]), "OTHER")
-    lethal = _lethal_rows(frame, vocab, banned) if play else set()
+    lethal = _lethal_rows(frame, vocab, banned) if a[A.VERB] in (Verb.PLAY_CARD, Verb.END_TURN) else set()
     room = ids.rooms.get(g[G.ROOM_TYPE], "normal")
     return Snapshot(g[G.TOTAL_FLOOR], max(1, int(seat[S.TURN_NUMBER])), foes,
                     min(3, max(1, g[G.ACT_INDEX]+1)), room,
@@ -189,7 +193,7 @@ def combats(frames, won, terminal_combats_won=None):
             c.drawn = max(c.drawn, cur.drawn)
             c.strength = max(c.strength, cur.strength)
             c.block = max(c.block, cur.block)
-        if continues and cur.lethal and cur.play and cur.play not in VALUE_CARDS:
+        if continues and cur.lethal and cur.play not in VALUE_CARDS:
             if not any(b > a for a, b in zip(cur.resources, nxt.resources)):
                 c.redundant += 1
         c.end, c.turn = i, cur.turn
