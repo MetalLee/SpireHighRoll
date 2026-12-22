@@ -34,7 +34,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not generate the depot file list.' }
 
 ## 2 · Colab A100
 
-在 [Colab 打开四格 Notebook](https://colab.research.google.com/github/MetalLee/SpireHighRoll/blob/main/notebooks/SpireHighRoll_Colab_A100.ipynb)，支持 L4（24GB）、A100 或 H100（训练主要受 CPU 游戏宿主机限制，L4 性价比最高且显存充裕）。CLI 申请返回 503 时可以尝试网页连接，连接前先检查已有实例，避免重复计费。网页显示已连接后仍需执行代码。若 CLI 已在同一实例启动训练，请勿重复运行。
+在 [Colab 打开五格 Notebook](https://colab.research.google.com/github/MetalLee/SpireHighRoll/blob/main/notebooks/SpireHighRoll_Colab_A100.ipynb)，支持 L4（24GB）、A100 或 H100（训练主要受 CPU 游戏宿主机限制，L4 性价比最高且显存充裕）。CLI 申请返回 503 时可以尝试网页连接，连接前先检查已有实例，避免重复计费。网页显示已连接后仍需执行代码。若 CLI 已在同一实例启动训练，请勿重复运行。
 
 第一格已预填仓库地址。如果已有 `/content/SpireHighRoll` 且工作区干净并跟踪远端分支，会自动 `git pull --ff-only` 同步最新代码；否则沿用本地副本。要使用新提交，请等当前训练完成并确认 Drive 已同步，再重跑第 1 格或打开最新 Notebook。续训时运行第 1 格和第 3 格即可。
 
@@ -42,6 +42,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not generate the depot file list.' }
 2. 独立自检跑到第 10 次更新，验证教师参与，再从 `checkpoints/smoke/` 恢复到第 12 次。
 3. 正式训练两小时。每满 5 分钟，在下一次更新完成后同步检查点，正常结束时也会同步。`combo` 与 `break50` 分别使用独立的 `checkpoints/combo/`、`checkpoints/break50/`，其余三种正式预设共用 `checkpoints/highroll/`。重复执行本格会从对应目录恢复训练，独立实验请先另存整个目录。
 4. 用相同 100 个种子做配对评测（始终使用统一的原始 `highroll` 评分尺子），输出胜率和 95% Wilson 区间、首回合击杀率、全赢局/第三幕爽分、各战斗前六回合峰值的 P90 与 Top-5 爽局种子。通过前向校验后在 `exports/` 保存 `IRONCLAD-<run_name>-ema.pt` 与 JSON 报告。
+5. 可选运行 `spire_highroll.card_stats`，用原版 v2.1 铁甲战士跑 200 个 A10 种子，在 `exports/` 生成抓牌率天梯表（JSON、Markdown），有符合条件的冷门牌时自动生成 `ironclad_offmeta_taste.json` 牌系表。
 
 ### 首跑兼容性
 

@@ -46,7 +46,7 @@ from spire_highroll.highroll import (Combat, Snapshot, VALUE_CARDS, _damage_delt
 from spire_highroll.warmstart import (BASE, SHA256, CriticWarmupManager, check_smoke, check_training, config, smoke_batch,
                                       verify_outputs, sync, resume_args, latest_checkpoint, warmstart_from_ema)
 from spire_highroll.quick_eval import summarize, wilson
-from spire_highroll import colab, quick_eval
+from spire_highroll import card_stats, colab, quick_eval
 
 
 class Core(unittest.TestCase):
@@ -664,9 +664,134 @@ class Core(unittest.TestCase):
                     publish.assert_not_called()
                     self.assertIn("WARNING", warn.call_args.args[0])
 
+    def test_card_stats(self):
+        win = dict(result="win", final_deck={"CLASH": 3, "RAGE": 1}, plays={"CLASH": 7, "SHIV": 4},
+                   offers={"CLASH": 10, "RAMPAGE": 12, "BASH": 20, "RUPTURE": 9, "CORRUPTION": 12},
+                   picks={"CLASH": 1, "CORRUPTION": 3}, card_reward_decisions=20, card_reward_skips=16)
+        other = dict(result="win", final_deck={}, plays={}, offers={}, picks={},
+                     card_reward_decisions=0, card_reward_skips=0)
+        loss = dict(other, result="loss", final_deck={"CLASH": 8}, plays={"CLASH": 22},
+                    offers={"CLASH": 10}, picks={"CLASH": 2}, card_reward_decisions=10, card_reward_skips=8)
+        report = card_stats.aggregate([win, other, loss], group_size=1)
+        json.dumps(report, allow_nan=False)
+        self.assertEqual(report["win_rate"], 2/3)
+        self.assertEqual(report["wilson95"], wilson(2, 3))
+        self.assertEqual(report["skip_rate"], .8)
+        self.assertEqual(report["offmeta_weights"], {"RAMPAGE": 1., "CLASH": .4})
+        cards = {c["name"]: c for c in report["cards"]}
+        self.assertEqual(list(cards)[:4], ["RAMPAGE", "RUPTURE", "CLASH", "CORRUPTION"])
+        self.assertTrue(cards["BASH"]["starter"])
+        self.assertIsNone(cards["RAGE"]["pick_rate"])
+        self.assertEqual(cards["SHIV"]["win_plays"], 4)
+        self.assertEqual(cards["SHIV"]["win_decks"], 0)
+        self.assertIsNone(cards["SHIV"]["pick_rate"])
+        self.assertEqual(cards["CLASH"], dict(name="CLASH", offered=20, picked=3, pick_rate=.15,
+                         win_decks=1, win_deck_rate=.5, avg_copies_in_win=1.5, max_copies_in_win=3,
+                         win_plays=7, starter=False, weirdness=.4))
+        families = report["taste_table"]["characters"]["IRONCLAD"]["families"]
+        self.assertEqual(families, {"offmeta_1": {"cards": {"RAMPAGE": 3}}, "offmeta_2": {"cards": {"CLASH": 3}}})
+        md = card_stats.render_markdown(report)
+        for word in ("CLASH", "15.00%", "80.00%", "Top 15", "offmeta_2", "Wilson"):
+            self.assertIn(word, md)
+        for rows in ([], [loss]):
+            r = card_stats.aggregate(rows)
+            self.assertIsNone(r["taste_table"])
+            self.assertEqual(r["wins"], 0)
+            self.assertEqual(r["skip_rate"], .8 if rows else None)
+            json.dumps(r, allow_nan=False)
+            self.assertIn("Ironclad", card_stats.render_markdown(r))
+            for c in r["cards"]:
+                self.assertIsNone(c["win_deck_rate"])
+                self.assertIsNone(c["avg_copies_in_win"])
+                self.assertEqual(c["win_plays"], 0)
+
+    def test_card_stats_parameters(self):
+        args = card_stats._parse_args(["--out", "report.json"])
+        self.assertEqual(args.seed, 104729)
+        census = card_stats.make_panel("ironclad-census-a10", args.seeds, ["IRONCLAD"], [10], rng_seed=args.seed)
+        evaluation = quick_eval.make_panel("highroll-a10", 100, ["IRONCLAD"], [10], rng_seed=41954)
+        self.assertTrue(set(census.seeds).isdisjoint(evaluation.seeds))
+        for key, values in dict(min_offers=[0], group_size=[0], copy_cap=[-1],
+                                max_pick_rate=[-.01, 1.1, float("nan"), float("inf")],
+                                weird_cutoff=[0, 1.1, float("nan"), float("inf")]).items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    card_stats.aggregate([], **{key: value})
+        with patch.object(card_stats, "load_config") as config, patch("sys.stderr"):
+            for flag, value in [("--seeds", "0"), ("--min-offers", "-1"), ("--max-pick-rate", "nan")]:
+                with patch.object(sys, "argv", ["card_stats", "--out", "r.json", flag, value]), self.assertRaises(SystemExit) as err:
+                    card_stats.main()
+                self.assertEqual(err.exception.code, 2)
+            config.assert_not_called()
+
+    def test_card_stats_taste(self):
+        import warnings
+        from spire.taste import load_table
+        vocab = Vocab.load(UP/"host/vocab/vocab.json")
+        names = "CLASH RAMPAGE RUPTURE BARRICADE CORRUPTION RAGE DEMON_FORM STRIKE_IRONCLAD".split()
+        row = dict(result="loss", offers=dict.fromkeys(names, 10), picks={},
+                   card_reward_decisions=80, card_reward_skips=80)
+        taste = card_stats.aggregate([row])["taste_table"]
+        path = TMP/"taste.json"
+        tmp = path.with_name(path.name + ".tmp")
+        with warnings.catch_warnings():
+            # Pinned taste.py reads via open(...).read() without a context manager.
+            warnings.filterwarnings("ignore", "unclosed file", ResourceWarning, r"spire\.taste$")
+            with patch.object(card_stats, "load_table", wraps=load_table) as validate:
+                card_stats._save(path, taste, vocab)
+                validate.assert_called_once_with(str(tmp), vocab)
+            version, table = load_table(str(path), vocab)
+            with self.assertRaises(AssertionError):
+                card_stats._save(path, {"version": 1, "characters": {"IRONCLAD": {"families": {}}}}, vocab)
+        self.assertFalse(tmp.exists())
+        self.assertEqual(json.loads(path.read_text("utf8")), taste)
+        card_stats._save(path, card_stats.aggregate([])["taste_table"], vocab)
+        self.assertFalse(path.exists())
+        self.assertEqual(version, 1)
+        self.assertEqual([len(f.cards) for f in table[vocab.id("character", "IRONCLAD")]], [6, 1])
+
+    def test_card_stats_frames(self):
+        from types import SimpleNamespace
+        from spire.schema import ActionCol as A, CardCol as C, G, OptionCol, OptionKind, Table, Verb, Zone
+        vocab = Vocab.load(UP/"host/vocab/vocab.json")
+        stats = card_stats.Census(vocab)
+        cards = np.zeros((6, len(C)), dtype=np.int32)
+        cards[:, C.CARD_ID] = [vocab.id("card", n) for n in ("CLASH", "RAGE", "CLASH", "CLASH", "RAGE")] + [1]
+        cards[2:, C.ZONE] = Zone.DECK
+        cards[2:, C.COUNT] = [2, 3, 7, 1]
+        cards[3, C.UPGRADE_LEVEL] = 1
+        cards[4, C.SEAT] = 1
+        options = np.zeros((2, len(OptionCol)), dtype=np.int32)
+        options[:, OptionCol.KIND] = OptionKind.CARD_REWARD_ALT
+        options[:, OptionCol.KEY_ID] = [vocab.id("card_reward_alt", k) for k in ("SKIP", "REROLL")]
+        actions = np.zeros((5, len(A)), dtype=np.int32)
+        actions[:, A.VERB] = [Verb.PICK_OFFER_CARD]*3 + [Verb.CHOOSE_OPTION]*2
+        actions[:, A.SRC_TABLE] = [Table.CARDS]*3 + [Table.OPTIONS]*2
+        actions[:, A.SRC_ROW] = [0, 1, 5, 0, 1]
+        g = {G.KIND: Kind.CARD_REWARD, G.ACTING_SEAT: 0, G.IN_COMBAT: 0}
+        frame = SimpleNamespace(gvals=g, actions=actions, table={Table.CARDS: cards, Table.OPTIONS: options}.__getitem__)
+        stats.on_job(0, SimpleNamespace(seed="first"))
+        stats.on_job(1, SimpleNamespace(seed="second"))
+        with patch.object(Vocab, "name", side_effect=AssertionError("uncached lookup")):
+            stats.on_decision(0, frame, 1)
+            stats.on_decision(0, frame, 4)
+            self.assertEqual(stats.episodes["first"]["card_reward_skips"], 0)
+            stats.on_decision(0, frame, 3)
+            cards[:, C.COUNT] = 0
+            g[G.KIND], g[G.IN_COMBAT] = Kind.COMBAT, 1
+            actions[0, A.VERB] = Verb.PLAY_CARD
+            stats.on_decision(0, frame, 0)
+        self.assertEqual(stats.episode_extra({"seed": "second"})["offers"], {})
+        self.assertEqual(stats.episode_extra({"seed": "first"}), dict(final_deck={"CLASH": 5},
+                         plays={"CLASH": 1}, offers={"CLASH": 3, "RAGE": 3}, picks={"RAGE": 1},
+                         card_reward_decisions=3, card_reward_skips=1))
+        self.assertFalse(stats.episodes)
+
     def test_delivery(self):
         cells = json.loads(next((ROOT/"notebooks").glob("*.ipynb")).read_text("utf8"))["cells"]
-        self.assertEqual(len(cells), 4)
+        self.assertEqual(len(cells), 5)
+        self.assertEqual(cells[4]["id"], "highroll-4")
+        self.assertIn('"-m", "spire_highroll.card_stats"', "".join(cells[4]["source"]))
         for cell in cells:
             ast.parse("".join(cell["source"]))
         build = "".join(cells[0]["source"])
