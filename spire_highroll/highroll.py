@@ -83,8 +83,9 @@ class Combat:
         if mode not in ("highroll", "combo", "offmeta"):
             raise ValueError(mode)
         if mode == "offmeta":
-            raw = .60*self.deck_offmeta*(.25 + .75*self.run_offmeta_usage) + .40*self.guarded_usage
-            return min(1., max(0., raw-.05*min(3, self.redundant)))
+            deck = min(1., self.deck_offmeta / .50)
+            raw = .60*deck*(.05 + .95*self.run_offmeta_usage) + .40*self.guarded_usage
+            return min(1., max(0., raw - .05*min(3, self.redundant)))
         guard = self.guard
         base, cap = [(30, 90), (55, 160), (80, 260)][self.act-1]
         burst = scaled(self.peak_turn_damage, base*(1.2 if self.room == "boss" else 1), cap)

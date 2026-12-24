@@ -37,7 +37,7 @@ from spire.learner import Learner, PPOConfig
 from spire.model import SpireNet, ModelConfig
 from spire.proto import parse_frame
 from spire.rewards import Facts, RoomIds
-from spire.rollout import RolloutStore, RolloutConfig, gae, GAEConfig
+from spire.rollout import RolloutStore, RolloutConfig, SegmentEnd, gae, GAEConfig
 from spire.schema import Kind, MsgType, Result
 from spire.synth import FrameGen, random_frame
 from spire.tokenize import Tokenizer
@@ -58,7 +58,7 @@ class Core(unittest.TestCase):
     def test_presets(self):
         for preset, alpha, pi in [("smoke", .4, .02), ("balanced", .4, .02),
                                   ("aggressive", .6, .01), ("fast_kill", .25, .02),
-                                  ("break50", .60, .012), ("combo", .90, .004), ("offmeta", .90, .002)]:
+                                  ("break50", .60, .012), ("combo", .90, .004), ("offmeta_v2", 1.75, .001)]:
             raw = config(preset)
             path = TMP/(preset+".json")
             path.write_text(json.dumps(raw))
@@ -67,21 +67,22 @@ class Core(unittest.TestCase):
             smoke = preset == "smoke"
             b50 = preset == "break50"
             combo = preset == "combo"
-            rare = preset == "offmeta"
+            rare = preset == "offmeta_v2"
             tuned = b50 or combo or rare
-            name = preset if preset in ("smoke", "break50", "combo", "offmeta") else "highroll"
+            name = preset if preset in ("smoke", "break50", "combo", "offmeta_v2") else "highroll"
             self.assertEqual(cfg.run_name, name)
             self.assertEqual(cfg.highroll["sync_dir"], "/content/drive/MyDrive/SpireHighRoll/checkpoints/"+name)
             self.assertEqual(cfg.highroll["critic_warmup_updates"], 3 if smoke else (15 if tuned else 10))
             self.assertEqual(cfg.highroll["alpha"], alpha)
-            self.assertEqual(cfg.highroll["reward_power"], 1.3 if rare else 1.6 if combo else (1.5 if b50 else 1.0))
-            self.assertEqual(cfg.highroll["reward_ref"], .85 if rare else .90 if combo else (.65 if b50 else 1.0))
+            self.assertEqual(cfg.highroll["reward_power"], 1.6 if combo else (1.5 if b50 else 1.0))
+            self.assertEqual(cfg.highroll["reward_ref"], .90 if combo else (.65 if b50 else 1.0))
             self.assertEqual(cfg.highroll["mode"],
-                             "fast_kill_only" if preset == "fast_kill" else (preset if combo or rare else "highroll"))
-            self.assertEqual((cfg.rewards.win, cfg.rewards.hp_coef), (.30, .02) if rare else
+                             "fast_kill_only" if preset == "fast_kill" else ("offmeta" if rare else "combo" if combo else "highroll"))
+            self.assertEqual((cfg.rewards.win, cfg.rewards.hp_coef), (.10, .01) if rare else
                              (.40, .03) if combo else (1.0, .1))
             if rare:
                 self.assertTrue(cfg.highroll["sync_on_finish"])
+                self.assertEqual((cfg.rewards.floor, cfg.rewards.elite, cfg.rewards.boss), (.003, .006, .03))
                 self.assertEqual((cfg.rewards.death, cfg.ppo.combat_temperature), (-.02, 1.))
                 self.assertTrue(cfg.ppo.taste.on)
                 self.assertEqual(cfg.ppo.taste, taste.TasteConfig(file=str(offmeta.TASTE_PATH),
@@ -159,7 +160,7 @@ class Core(unittest.TestCase):
         self.assertEqual((first.deck_offmeta, last.deck_offmeta), (.5, .5))
         self.assertEqual((first.total_plays, first.offmeta_plays, first.offmeta_usage), (3, 2., 1.))
         self.assertEqual((first.run_offmeta_usage, last.run_offmeta_usage), (.5, .5))
-        self.assertAlmostEqual(last.score("offmeta"), .3*(.25 + .75*.5) + .2)
+        self.assertAlmostEqual(last.score("offmeta"), .6*(.05 + .95*.5) + .2)
         self.assertLess(replace(last, turn=11).score("offmeta"), last.score("offmeta"))
         self.assertEqual(replace(last, total_plays=10).offmeta_usage, .2)
 
@@ -170,7 +171,7 @@ class Core(unittest.TestCase):
             record.update(episode_extra(record))
             return SimpleNamespace(partial=False, episodes=[record]), None
 
-        cfg = train.build(train.TrainConfig, config("offmeta"))
+        cfg = train.build(train.TrainConfig, config("offmeta_v2"))
         with patch.object(quick_eval, "make_hosts", return_value=[]), patch.object(quick_eval, "TorchPolicy"), \
                 patch.object(quick_eval, "evaluate", evaluate):
             r, = quick_eval.run([], "test", None, SimpleNamespace(vocab=v), cfg)
@@ -178,12 +179,12 @@ class Core(unittest.TestCase):
                          (.5, 6, {"FIEND_FIRE": 6}))
 
     def test_offmeta_usage_gate(self):
-        deck = Snapshot(1, 0, deck_offmeta=6., deck_drafted=6)
+        deck = Snapshot(1, 0, deck_offmeta=3., deck_drafted=6)
         rare = Snapshot(1, 1, play="OTHER", offmeta_play=1.)
         ordinary = replace(rare, offmeta_play=0.)
         unused, = combats([deck, ordinary, ordinary], True)
         active, = combats([deck, rare, rare], True)
-        self.assertAlmostEqual(unused.score("offmeta"), .15)
+        self.assertAlmostEqual(unused.score("offmeta"), .030)
         self.assertAlmostEqual(active.score("offmeta"), 1.)
         # A boss has no time penalty at turn 7, isolating the denominator effect.
         early, late = [combats([deck, replace(rare, room="boss"), rare] +
@@ -191,6 +192,38 @@ class Core(unittest.TestCase):
         self.assertEqual((early.total_plays, late.total_plays), (6, 6))
         self.assertAlmostEqual(late.offmeta_usage, 2/3)
         self.assertLessEqual(late.score("offmeta"), early.score("offmeta"))
+
+    def test_offmeta_ev(self):
+        def score(density, usage):
+            return Combat(1, "normal", deck_offmeta=density, run_offmeta_usage=usage,
+                          total_plays=4, offmeta_plays=2*usage).score("offmeta")
+
+        unused = score(.50, 0.)
+        mainstream = score(.116, .137)
+        self.assertAlmostEqual(unused, .030)
+        self.assertLess(unused, mainstream)
+        self.assertLess(unused, score(.50, .40))
+
+        trace = []
+        for won, turn in enumerate([4]*16 + [5]*4):
+            trace.append(Snapshot(won+1, 0, combats_won=won, deck_offmeta=2.32, deck_drafted=20))
+            trace.append(Snapshot(won+1, turn, combats_won=won, play="OTHER", offmeta_play=2*.137))
+        mixed = combats(trace, True)
+        self.assertEqual(len(mixed), 20)
+        self.assertAlmostEqual(mixed[0].run_offmeta_usage, .137*(16 + 4*.75)/20)
+        self.assertLess(unused, sum(c.score("offmeta") for c in mixed)/len(mixed))
+
+        alpha = config("offmeta_v2")["highroll"]["alpha"]
+
+        def ev(wr, bonus, death=.14):
+            return wr*(.40 + alpha*bonus) + (1-wr)*death
+
+        base = ev(.65, mainstream)
+        self.assertGreater(ev(.53, score(.28, .40)), base)
+        # Early deaths earn less progress. With ordinary late deaths the ordering reverses.
+        saturated = score(.50, 1.)
+        self.assertLess(ev(.15, saturated, death=.08), base)
+        self.assertGreater(ev(.15, saturated), base)
 
     def test_offmeta_summary(self):
         fight = dict(turn=1, played=2, drawn=5, peak_turn_damage=40, strength=0, block=0)
@@ -438,7 +471,7 @@ class Core(unittest.TestCase):
         self.assertAlmostEqual(win_sum["act3_fun_mean"], .50)
         self.assertAlmostEqual(win_sum["peak_combat_fun"], .64)
         for mode, alpha, power, ref in (("highroll", .60, 1.5, .65), ("combo", .90, 1.6, .90),
-                                         ("offmeta", .90, 1.3, .85)):
+                                         ("offmeta", 1.75, 1., 1.)):
             out = []
             st = RolloutStore(out.append, RoomIds(2, 3), config=RolloutConfig(segment_len=4, max_pending_steps=64))
             st.highroll = dict(alpha=alpha, mode=mode, reward_power=power, reward_ref=ref)
@@ -454,7 +487,7 @@ class Core(unittest.TestCase):
             got_delta = float(out[0].rewards[0] - base_out[0].rewards[0])
             c_exp = combats([Snapshot(1, 1, [(0, 1, 50)], played=6, drawn=8, play="OTHER", offmeta_play=1.)], True, 1)[0]
             if mode == "offmeta":
-                self.assertAlmostEqual(got_delta, .90*(.2/.85)**1.3, places=6)
+                self.assertAlmostEqual(got_delta, 1.75*.2, places=6)
             self.assertAlmostEqual(got_delta, alpha * shape_score(c_exp.score(mode), power, ref), places=6)
 
     def test_combo_hl_gauss_margin(self):
@@ -464,14 +497,15 @@ class Core(unittest.TestCase):
         for post_map in (False, True):
             for nine in (False, True):
                 with self.subTest(post_map=post_map, nine=nine):
-                    self.check_margin("offmeta", post_map=post_map, nine=nine)
-        self.check_margin("offmeta", Result.LOSS)
+                    self.check_margin("offmeta_v2", post_map=post_map, nine=nine)
+        self.check_margin("offmeta_v2", cut=True)
+        self.check_margin("offmeta_v2", Result.LOSS)
 
-    def check_margin(self, preset, result=Result.WIN, *, post_map=False, nine=False):
+    def check_margin(self, preset, result=Result.WIN, *, post_map=False, nine=False, cut=False):
         cfg = train.build(train.TrainConfig, config(preset))
         rooms = RoomIds(2, 3)
         self.assertEqual(cfg.ppo.gae.gamma, 1.)
-        for v_init in (1.5, 1.8, 2.0):
+        for v_init in ((2.0,) if cut else (1.5, 1.8, 2.0)):
             out, base_out = [], []
             st = RolloutStore(out.append, rooms, rewards=cfg.rewards,
                               config=RolloutConfig(segment_len=256, max_pending_steps=4096))
@@ -484,39 +518,42 @@ class Core(unittest.TestCase):
             elites = bosses = won = 0
             for f_idx in range(1, 52):
                 m = Facts(MsgType.OBS, 0, Kind.MAP, f_idx, 1, False, .9, 3, False, elites, bosses)
-                tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6))
-                st.add_step(0, m, 0, 0, 0., v_init, 0)
-                st0.add_step(0, m, 0, 0, 0., v_init, 0)
+                # Include noncombat decisions (path, drafting, shops) in the longer CUT fixture.
+                for _ in range(4 if cut else 1):
+                    tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6))
+                    st.add_step(0, m, 0, 0, 0., v_init, 0)
+                    st0.add_step(0, m, 0, 0, 0., v_init, 0)
                 is_boss = f_idx in (17, 34, 50, 51)
                 is_elite = f_idx in (6, 12, 22, 28, 39, 45) or (nine and f_idx in (9, 25, 43))
-                if is_boss or is_elite or (f_idx % 2 == 1 and f_idx < 50):
+                normal = f_idx % 3 != 0 if cut else f_idx % 2 == 1
+                if is_boss or is_elite or (normal and f_idx < 50):
                     room = 3 if is_boss else (2 if is_elite else 1)
                     act = 1 if f_idx <= 17 else (2 if f_idx <= 34 else 3)
                     rname = "boss" if is_boss else ("elite" if is_elite else "normal")
                     c_fact = Facts(MsgType.OBS, 0, Kind.COMBAT, f_idx, room, True, .85, 5, False, elites, bosses)
-                    tr.telemetry.append(Snapshot(f_idx, 1, [(0, 1, 400)], act=act, room=rname,
-                                                 played=15, drawn=19, strength=35, play="OTHER", combats_won=won,
-                                                 offmeta_play=1.))
-                    if preset == "offmeta":
-                        tr.telemetry.append(tr.telemetry[-1])
+                    play = Snapshot(f_idx, 1, [(0, 1, 400)], act=act, room=rname, played=15, drawn=19,
+                                    strength=35, play="OTHER", combats_won=won, offmeta_play=1.)
+                    steps = 15 if cut else 2 if preset == "offmeta_v2" else 1
+                    for _ in range(steps):
+                        tr.telemetry.append(play)
                         st.add_step(0, c_fact, 0, 0, 0., v_init, 0)
                         st0.add_step(0, c_fact, 0, 0, 0., v_init, 0)
-                    st.add_step(0, c_fact, 0, 0, 0., v_init, 0)
-                    st0.add_step(0, c_fact, 0, 0, 0., v_init, 0)
                     if is_elite:
                         elites += 1
                     if is_boss:
                         bosses += 1
-                    if preset == "offmeta" and f_idx == 51 and not post_map:
+                    if preset == "offmeta_v2" and f_idx == 51 and not post_map:
                         # The last combat transitions directly to WIN or death.
                         won += int(result == Result.WIN)
                         bosses -= int(result == Result.LOSS)
                         continue
                     won += 1
                     post = Facts(MsgType.OBS, 0, Kind.MAP, f_idx, 1, False, .85, 3, False, elites, bosses)
-                    tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6))
-                    st.add_step(0, post, 0, 0, 0., v_init, 0)
-                    st0.add_step(0, post, 0, 0, 0., v_init, 0)
+                    # Reward selection and post-combat decisions.
+                    for _ in range(4 if cut else 1):
+                        tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6))
+                        st.add_step(0, post, 0, 0, 0., v_init, 0)
+                        st0.add_step(0, post, 0, 0, 0., v_init, 0)
             term = Facts(MsgType.TERMINAL, result, Kind.NONE, 51, 3, False, 0., 0, False, elites, bosses)
             st.end_episode(0, term, combats_won=won)
             st0.end_episode(0, term, combats_won=won)
@@ -526,6 +563,12 @@ class Core(unittest.TestCase):
                                               np.concatenate([s.rewards for s in base_out]))
                 continue
             self.assertAlmostEqual(bonus, cfg.highroll["alpha"], places=5)
+            if cut:
+                out = out[:3]
+                self.assertEqual(sum(map(len, out)), 768)
+                self.assertEqual(out[-1].end, SegmentEnd.CUT)
+                self.assertEqual(out[-1].bootstrap_value, 2.)
+            self.assertEqual((cfg.model.value_vmin, cfg.model.value_vmax), (-.5, 2.5))
             _, ret = gae(out, cfg.ppo.gae)
             stats = diagnostics(ret, cfg.model.value_vmin, cfg.model.value_vmax)
             self.assertEqual(stats["value_target_clip_rate"], 0.)
@@ -566,7 +609,7 @@ class Core(unittest.TestCase):
             c = combats([snapshot(f, choice, v), snapshot(f, 0, v)], True)[0]
             self.assertEqual(c.redundant, 1)
             self.assertEqual(c.run_offmeta_usage, 0.)
-            self.assertAlmostEqual(replace(c, deck_offmeta=1.).score("offmeta"), .10)
+            self.assertAlmostEqual(replace(c, deck_offmeta=1.).score("offmeta"), 0.)
         preview[V.SHOWN] = 12
         self.assertFalse(is_single_action_lethal_ready(f, v))
         preview[V.SHOWN] = 20
@@ -628,7 +671,7 @@ class Core(unittest.TestCase):
         tok = Tokenizer(v)
         net = SpireNet(tok.layout, ModelConfig(d_model=64, n_layers=2, n_heads=4, d_ff=128,
                        d_id=16, d_cond=16, d_static=32, value_bins=51))
-        cfg = train.build(train.TrainConfig, config("offmeta"))
+        cfg = train.build(train.TrainConfig, config("offmeta_v2"))
         # FakeHost offers synthetic card IDs. Give every episode a matching family.
         path = TMP/"synthetic_taste.json"
         family = {"cards": dict.fromkeys(v["card"].entries[2:], 3)}
@@ -724,13 +767,14 @@ class Core(unittest.TestCase):
         tok = Tokenizer(synthetic_vocab_catalog()[0])
         net = SpireNet(tok.layout, ModelConfig(d_model=64, n_layers=2, n_heads=4, d_ff=128,
                        d_id=16, d_cond=16, d_static=32, value_bins=51)).eval()
-        learner = Learner(net, tok, PPOConfig(value_clip=None), device="cpu")
+        learner = Learner(net, tok, PPOConfig(value_clip=None, lr=1.5e-5), device="cpu")
         learner.teacher = copy.deepcopy(net).eval()
         learner.teacher_sha256 = SHA256
         with torch.no_grad():
             next(net.parameters()).add_(.1)
         warmstart_from_ema(learner)
         manager = learner.warmup = CriticWarmupManager(learner, 3)
+        self.assertEqual(manager.warmup_opt.param_groups[0]["lr"], max(learner.cfg.lr, 1e-4))
         batch = smoke_batch(tok, "cpu")
         before = {k: p.detach().clone() for k, p in net.named_parameters()}
         logits = net(batch)["logits"].detach()
@@ -978,7 +1022,9 @@ class Core(unittest.TestCase):
         self.assertFalse(stats.episodes)
 
     def test_delivery(self):
-        cells = json.loads(next((ROOT/"notebooks").glob("*.ipynb")).read_text("utf8"))["cells"]
+        notebook = json.loads(next((ROOT/"notebooks").glob("*.ipynb")).read_text("utf8"))
+        self.assertEqual(notebook["nbformat"], 4)
+        cells = notebook["cells"]
         self.assertEqual(len(cells), 5)
         self.assertEqual(cells[4]["id"], "highroll-4")
         self.assertIn('"-m", "spire_highroll.card_stats"', "".join(cells[4]["source"]))
@@ -990,8 +1036,12 @@ class Core(unittest.TestCase):
         self.assertIn('k == "spire_highroll" or k.startswith("spire_highroll.")', build[:purge])
         for module in ("colab", "warmstart"):
             self.assertLess(purge, build.index("from spire_highroll." + module))
-        self.assertIn('PRESET = "offmeta"', build)
-        self.assertIn('PRESET in ("offmeta", "combo", "break50")', build)
+        assignments = {node.targets[0].id: node.value for node in ast.parse(build).body
+                       if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
+        self.assertEqual(ast.literal_eval(assignments["PRESET"]), "offmeta_v2")
+        mapping = compile(ast.Expression(assignments["run_name"]), "<cell 1>", "eval")
+        for preset in ("offmeta_v2", "combo", "break50", "balanced", "aggressive", "fast_kill"):
+            self.assertEqual(eval(mapping, {"__builtins__": {}, "PRESET": preset}), config(preset)["run_name"])
         self.assertIn("https://github.com/MetalLee/SpireHighRoll.git", build)
         self.assertIn('("L4", "A100", "H100")', build)
         self.assertIn("env={**os.environ, **dotnet_env}", build)

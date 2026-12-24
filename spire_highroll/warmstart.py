@@ -14,7 +14,7 @@ from .offmeta import TASTE_PATH
 BASE = "models/IRONCLAD-S49-v41954-ema.pt"
 SHA256 = "7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686"
 PRESETS = {"smoke": (.40, .02), "balanced": (.40, .02), "aggressive": (.60, .01),
-           "fast_kill": (.25, .02), "break50": (.60, .012), "combo": (.90, .004), "offmeta": (.90, .002)}
+           "fast_kill": (.25, .02), "break50": (.60, .012), "combo": (.90, .004), "offmeta_v2": (1.75, .001)}
 
 
 def flags(t):
@@ -30,9 +30,9 @@ def config(preset="balanced"):
     smoke = preset == "smoke"
     break50 = preset == "break50"
     combo = preset == "combo"
-    offmeta = preset == "offmeta"
+    offmeta = preset == "offmeta_v2"
     tuned = break50 or combo or offmeta
-    name = preset if preset in ("smoke", "break50", "combo", "offmeta") else "highroll"
+    name = preset if preset in ("smoke", "break50", "combo", "offmeta_v2") else "highroll"
     mode = "fast_kill_only" if preset == "fast_kill" else ("combo" if combo else "highroll")
     path = Path(train.__file__).parents[1]/"configs/runs/S49-ironclad-19m-kick-v01140.json"
     d = json.loads(path.read_text("utf8"))
@@ -43,8 +43,8 @@ def config(preset="balanced"):
         critic_warmup_updates=3 if smoke else (15 if tuned else 10), sync_on_finish=True,
         sync_dir=f"/content/drive/MyDrive/SpireHighRoll/checkpoints/{name}"))
     if offmeta:
-        d["highroll"].update(mode="offmeta", reward_power=1.3, reward_ref=.85)
-        d["rewards"].update(win=.30, death=-.02, hp_coef=.02)
+        d["highroll"].update(mode="offmeta", reward_power=1.0, reward_ref=1.0)
+        d["rewards"].update(floor=.003, elite=.006, boss=.03, win=.10, death=-.02, hp_coef=.01)
         d["ppo"].update(combat_temperature=1., taste=dict(
             file=str(TASTE_PATH), p_episode=.65, eps=.65, seed=202603, p_thin=0., thin_deck=24, start_floor=0))
     if combo:
@@ -75,7 +75,7 @@ class CriticWarmupManager:
         head = model.val_dist if model.val_dist is not None else model.value_head
         self.params = list(head.parameters()) + list(model.aux_head.parameters())
         self.fused = self.params[0].is_cuda and hasattr(torch, "_fused_adamw_")
-        self.warmup_opt = torch.optim.AdamW(self.params, lr=max(cfg.lr, 3e-5), betas=cfg.betas,
+        self.warmup_opt = torch.optim.AdamW(self.params, lr=max(cfg.lr, 1e-4), betas=cfg.betas,
                                            weight_decay=cfg.weight_decay, eps=cfg.adam_eps,
                                            fused=self.fused)
 
