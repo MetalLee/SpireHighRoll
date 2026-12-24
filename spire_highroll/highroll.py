@@ -7,7 +7,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from spire.schema import (ActionCol as A, CardCol, CreatureCol as C, CreatureKind,
-                          G, PowerCol as P, SeatCol as S, Table, VarCol as V, Verb)
+                          G, PowerCol as P, SeatCol as S, Table, VarCol as V, Verb, Zone)
+
+from .offmeta import COPY_CAP, OFFMETA_STARTERS, OFFMETA_WEIGHTS, deck_density
 
 VALUE_CARDS = {"ALCHEMIZE", "FEED", "GENETIC_ALGORITHM", "HAND_OF_GREED", "NOT_YET", "REAPER_FORM", "WISH"}
 GUARDS = {"BUFFER_POWER", "HARDENED_SHELL_POWER", "HARD_TO_KILL_POWER", "ILLUSION_POWER",
@@ -22,6 +24,8 @@ def _vocab_cache(vocab):
 
     return SimpleNamespace(strength=ids("power", ["STRENGTH_POWER"]),
                            guards=ids("power", GUARDS), cards=ids("card", VALUE_CARDS),
+                           starters=set(ids("card", OFFMETA_STARTERS)),
+                           offmeta={i: OFFMETA_WEIGHTS[k] for i, k in ids("card", OFFMETA_WEIGHTS).items()},
                            damage=ids("var_name", ["Damage", "CalculatedDamage"]),
                            calculated=vocab.id("var_name", "CalculatedDamage"),
                            rooms={i: name.lower() for i, name in ids("enum:RoomType", ["Elite", "Boss"]).items()})
@@ -51,6 +55,22 @@ class Combat:
     strength: int = 0
     block: int = 0
     redundant: int = 0
+    deck_offmeta: float = 0.
+    offmeta_plays: float = 0.
+    total_plays: int = 0
+    run_offmeta_usage: float = 0.
+
+    @property
+    def guard(self):
+        return 1/(1+max(0, self.turn-ROOMS[self.room][2])/3)
+
+    @property
+    def guarded_usage(self):
+        return self.guard * (self.redundant == 0) * self.offmeta_usage
+
+    @property
+    def offmeta_usage(self):
+        return min(1., self.offmeta_plays / max(2., .5*self.total_plays))
 
     @property
     def weight(self):
@@ -60,9 +80,12 @@ class Combat:
         s = speed(self.turn, self.room)
         if mode == "fast_kill_only":
             return s
-        if mode not in ("highroll", "combo"):
+        if mode not in ("highroll", "combo", "offmeta"):
             raise ValueError(mode)
-        guard = 1/(1+max(0, self.turn-ROOMS[self.room][2])/3)
+        if mode == "offmeta":
+            raw = .60*self.deck_offmeta*(.25 + .75*self.run_offmeta_usage) + .40*self.guarded_usage
+            return min(1., max(0., raw-.05*min(3, self.redundant)))
+        guard = self.guard
         base, cap = [(30, 90), (55, 160), (80, 260)][self.act-1]
         burst = scaled(self.peak_turn_damage, base*(1.2 if self.room == "boss" else 1), cap)
         scale = max(scaled(self.strength, 7, 28), scaled(self.block, 39, 161))
@@ -90,6 +113,9 @@ class Snapshot:
     play: str = ""
     lethal: bool = False
     combats_won: int = 0
+    offmeta_play: float = 0.
+    deck_offmeta: float = 0.
+    deck_drafted: int = 0
 
 
 def _lethal_rows(frame, vocab, banned):
@@ -121,12 +147,28 @@ def is_single_action_lethal_ready(frame, vocab, banned=()):
     return bool(_lethal_rows(frame, vocab, banned))
 
 
-def snapshot(frame, action, vocab, banned=()):
+def snapshot(frame, action, vocab, banned=(), *, deck_counts=None):
     g = frame.gvals
     count = int(g[G.COMBATS_WON])
-    if not g[G.IN_COMBAT]:
-        return Snapshot(g[G.TOTAL_FLOOR], 0, combats_won=count)
     ids = _vocab_cache(vocab)
+    if not g[G.IN_COMBAT]:
+        # Evaluation retains only the latest counts per episode.
+        counts = {} if deck_counts is None else deck_counts
+        counts.clear()
+        try:
+            rows = frame.table(Table.CARDS)
+        except (AttributeError, KeyError, IndexError):
+            rows = ()
+        acting = int(g[G.ACTING_SEAT])
+        for row in rows if rows is not None else ():
+            if row[CardCol.ZONE] != Zone.DECK or row[CardCol.SEAT] != acting:
+                continue
+            cid = int(row[CardCol.CARD_ID])
+            if cid > 1 and cid not in ids.starters:
+                counts[cid] = counts.get(cid, 0) + int(row[CardCol.COUNT])
+        mass = sum(min(COPY_CAP, n)*w for cid, n in counts.items() if (w := ids.offmeta.get(cid, 0.)) > 0.)
+        return Snapshot(g[G.TOTAL_FLOOR], 0, combats_won=count,
+                        deck_offmeta=mass, deck_drafted=sum(counts.values()))
     seat = frame.table(Table.SEATS)[0]
     foes = [(int(e[C.SLOT_ID]), int(e[C.MODEL_ID]), int(e[C.HP]))
             for e in frame.table(Table.CREATURES) if e[C.KIND] == CreatureKind.ENEMY and e[C.HP] > 0]
@@ -134,16 +176,19 @@ def snapshot(frame, action, vocab, banned=()):
                    if p[P.OWNER_ROW] == seat[S.CREATURE_ROW] and p[P.POWER_ID] in ids.strength)
     a = frame.actions[action]
     play = ""
+    offmeta_play = 0.
     if a[A.VERB] == Verb.PLAY_CARD:
         card = frame.table(Table.CARDS)[a[A.SRC_ROW]]
-        play = ids.cards.get(int(card[CardCol.CARD_ID]), "OTHER")
+        cid = int(card[CardCol.CARD_ID])
+        play = ids.cards.get(cid, "OTHER")
+        offmeta_play = ids.offmeta.get(cid, 0.)
     lethal = _lethal_rows(frame, vocab, banned) if a[A.VERB] in (Verb.PLAY_CARD, Verb.END_TURN) else set()
     room = ids.rooms.get(g[G.ROOM_TYPE], "normal")
     return Snapshot(g[G.TOTAL_FLOOR], max(1, int(seat[S.TURN_NUMBER])), foes,
                     min(3, max(1, g[G.ACT_INDEX]+1)), room,
                     int(seat[S.CARDS_PLAYED_TURN]), int(seat[S.CARDS_DRAWN_TURN]),
                     strength, int(seat[S.BLOCK]), tuple(int(seat[i]) for i in (S.HP, S.MAX_HP, S.GOLD)),
-                    play, bool(lethal) and action not in lethal, count)
+                    play, bool(lethal) and action not in lethal, count, offmeta_play)
 
 
 def _damage_delta(prev_enemies, cur_enemies):
@@ -170,9 +215,11 @@ def _damage_delta(prev_enemies, cur_enemies):
 def combats(frames, won, terminal_combats_won=None):
     """Only a counter increment or the winning terminal confirms a kill."""
     result = []
-    prev = None
+    prev = last_deck = None
     for i, cur in enumerate(frames):
         if cur is None or not cur.turn:
+            if cur is not None:
+                last_deck = cur
             prev = None
             continue
         if prev is None:
@@ -185,7 +232,9 @@ def combats(frames, won, terminal_combats_won=None):
         count = terminal_combats_won if final else (nxt.combats_won if nxt else None)
         killed = (count is not None and count > cur.combats_won) or (final and won)
         continues = not killed and nxt is not None and nxt.turn > 0 and nxt.floor == cur.floor
+        c.total_plays += int(bool(cur.play))
         if cur.turn <= 6:
+            c.offmeta_plays += cur.offmeta_play
             if continues or killed:
                 damage += _damage_delta(cur.enemies, nxt.enemies if continues else [])
                 c.peak_turn_damage = max(c.peak_turn_damage, damage)
@@ -200,6 +249,11 @@ def combats(frames, won, terminal_combats_won=None):
         if killed:
             result.append(c)
         prev = cur if continues else None
+    density = deck_density(last_deck.deck_offmeta, last_deck.deck_drafted) if last_deck else 0.
+    run_usage = sum(c.guarded_usage for c in result)/len(result) if result else 0.
+    for c in result:
+        c.deck_offmeta = density
+        c.run_offmeta_usage = run_usage
     return result
 
 

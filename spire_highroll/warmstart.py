@@ -9,10 +9,12 @@ import numpy as np
 import torch
 from spire.schema import Kind, reset_flags_for
 
+from .offmeta import TASTE_PATH
+
 BASE = "models/IRONCLAD-S49-v41954-ema.pt"
 SHA256 = "7834cb9f99c75aaee9eb7b919f4fcf1b2ed443b529907e9d014df23ee33fc686"
 PRESETS = {"smoke": (.40, .02), "balanced": (.40, .02), "aggressive": (.60, .01),
-           "fast_kill": (.25, .02), "break50": (.60, .012), "combo": (.90, .004)}
+           "fast_kill": (.25, .02), "break50": (.60, .012), "combo": (.90, .004), "offmeta": (.90, .002)}
 
 
 def flags(t):
@@ -28,8 +30,9 @@ def config(preset="balanced"):
     smoke = preset == "smoke"
     break50 = preset == "break50"
     combo = preset == "combo"
-    tuned = break50 or combo
-    name = preset if preset in ("smoke", "break50", "combo") else "highroll"
+    offmeta = preset == "offmeta"
+    tuned = break50 or combo or offmeta
+    name = preset if preset in ("smoke", "break50", "combo", "offmeta") else "highroll"
     mode = "fast_kill_only" if preset == "fast_kill" else ("combo" if combo else "highroll")
     path = Path(train.__file__).parents[1]/"configs/runs/S49-ironclad-19m-kick-v01140.json"
     d = json.loads(path.read_text("utf8"))
@@ -39,6 +42,11 @@ def config(preset="balanced"):
         reward_ref=.90 if combo else (.65 if break50 else 1.0),
         critic_warmup_updates=3 if smoke else (15 if tuned else 10), sync_on_finish=True,
         sync_dir=f"/content/drive/MyDrive/SpireHighRoll/checkpoints/{name}"))
+    if offmeta:
+        d["highroll"].update(mode="offmeta", reward_power=1.3, reward_ref=.85)
+        d["rewards"].update(win=.30, death=-.02, hp_coef=.02)
+        d["ppo"].update(combat_temperature=1., taste=dict(
+            file=str(TASTE_PATH), p_episode=.65, eps=.65, seed=202603, p_thin=0., thin_deck=24, start_floor=0))
     if combo:
         d["rewards"].update(win=.40, hp_coef=.03)
     d["model"].update(public_inputs_v2=True, plan_slots=1)
@@ -55,7 +63,7 @@ def config(preset="balanced"):
     ppo_updates = dict(minibatch=batch, micro_batch=batch, kickstart=dict(
         teacher=BASE, pi_coef=pi, v_coef=0., phase=1, fade_updates=1, smooth=[]))
     if tuned:
-        ppo_updates.update(lr=1.5e-5, ema_decay=.990 if combo else .993)
+        ppo_updates.update(lr=1.5e-5, ema_decay=.993 if break50 else .990)
     d["ppo"].update(ppo_updates)
     return d
 

@@ -38,17 +38,19 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not generate the depot file list.' }
 
 第一格已预填仓库地址。如果已有 `/content/SpireHighRoll` 且工作区干净并跟踪远端分支，会自动 `git pull --ff-only` 同步最新代码；否则沿用本地副本。要使用新提交，请等当前训练完成并确认 Drive 已同步，再重跑第 1 格或打开最新 Notebook。续训时运行第 1 格和第 3 格即可。
 
-1. 构建并校验 .NET 9 宿主，下载并核对 19.44M 参数的 S49 EMA。Notebook 默认使用 `combo`（Round 3 破局连招档），也可选 `break50`、`balanced`、`aggressive` 或 `fast_kill`。
+1. 构建并校验 .NET 9 宿主，下载并核对 19.44M 参数的 S49 EMA。Notebook 默认使用 `offmeta`（SL 赌狗心态全能邪修战士），也可选 `combo`、`break50`、`balanced`、`aggressive` 或 `fast_kill`。
 2. 独立自检跑到第 10 次更新，验证教师参与，再从 `checkpoints/smoke/` 恢复到第 12 次。
-3. 正式训练两小时。每满 5 分钟，在下一次更新完成后同步检查点，正常结束时也会同步。`combo` 与 `break50` 分别使用独立的 `checkpoints/combo/`、`checkpoints/break50/`，其余三种正式预设共用 `checkpoints/highroll/`。重复执行本格会从对应目录恢复训练，独立实验请先另存整个目录。
-4. 用相同 100 个种子做配对评测（始终使用统一的原始 `highroll` 评分尺子），输出胜率和 95% Wilson 区间、首回合击杀率、全赢局/第三幕爽分、各战斗前六回合峰值的 P90 与 Top-5 爽局种子。通过前向校验后在 `exports/` 保存 `IRONCLAD-<run_name>-ema.pt` 与 JSON 报告。
+3. 正式训练两小时。每满 5 分钟，在下一次更新完成后同步检查点，正常结束时也会同步。默认档独立使用 `checkpoints/offmeta/`。`combo` 与 `break50` 分别使用独立的 `checkpoints/combo/`、`checkpoints/break50/`，其余三种正式预设共用 `checkpoints/highroll/`。重复执行本格会从对应目录恢复训练，独立实验请先另存整个目录。
+4. 用相同 100 个种子做配对评测（始终使用统一的原始 `highroll` 评分尺子），输出胜率和 95% Wilson 区间、首回合击杀率、全赢局/第三幕爽分、各战斗前六回合峰值的 P90 与 Top-5 爽局种子。另报赢局冷门牌密度、张数、战斗使用率和 Top-5 冷门种子。默认导出 `exports/IRONCLAD-offmeta-ema.pt`。通过前向校验后在 `exports/` 保存 `IRONCLAD-<run_name>-ema.pt` 与 JSON 报告。
 5. 可选运行 `spire_highroll.card_stats`，用原版 v2.1 铁甲战士跑 200 个 A10 种子，在 `exports/` 生成抓牌率天梯表（JSON、Markdown），有符合条件的冷门牌时自动生成 `ironclad_offmeta_taste.json` 牌系表。
+
+`offmeta` 从 200 局基线统计中选出 38 张冷门牌，分为五个牌系。65% 的对局随机选一系，出现符合条件的奖励牌时有 65% 概率从中抽取，单卡已有 3 张后停止引导。训练使用仓库内的 `spire_highroll/offmeta_taste.json`，第 5 格不会覆盖它。赢局额外奖励中，60% 看最后一次非战斗决策时的冷门牌加权密度（排除初始牌，分母至少 6，每种最多计 4 张），40% 看各战斗前六回合实际使用情况。拖延斩杀会扣分。
 
 ### 首跑兼容性
 
 - 部分 Colab 环境同时列出根 cgroup 和嵌套的 `jupyter-children` 挂载，曾导致 .NET 9 启动崩溃。第一格检测到这一布局时，用 GCC 生成临时库，通过子进程的 `LD_PRELOAD` 让 CoreCLR 优先读取匹配的挂载记录。系统挂载和资源限额保持原样。
 - 首次编译曾让宿主等待超过 180 秒，采样端 CUDA Graphs 也曾触发非法显存访问。各预设默认关闭采样端和学习端的 `torch.compile`，关闭采样及评测端 CUDA Graphs，保留学习端 CUDA Graphs。
-- 自检失败时先查看训练输出和 `upstream/spirenet/runs/smoke/errors.jsonl`。若提示旧的 Drive 自检状态，先将 `checkpoints/smoke` 另存，再重跑第 2 格。保留正式训练的 `checkpoints/highroll`。
+- 自检失败时先查看训练输出和 `upstream/spirenet/runs/smoke/errors.jsonl`。若提示旧的 Drive 自检状态，先将 `checkpoints/smoke` 另存，再重跑第 2 格。保留正式训练对应的检查点目录。
 
 关注 `metrics.jsonl` 的 `value_target_clip_rate`（目标低于 1%）和 `rollout.early_flushed_episodes`。正常对局在终局时回填奖励。待处理步数超过 4096 时，系统会提前释放已封存的片段以限制内存占用，该局只保留原始奖励，不再追加 HighRoll 奖励。判斩杀仅使用单敌、单次伤害的指定目标预览。自动结算期间只能观察相邻决策帧的净变化。100 局结果适合初筛。
 
@@ -57,7 +59,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not generate the depot file list.' }
 关闭游戏，下载导出文件，确认 Advisor 使用 `%LOCALAPPDATA%\SpireAdvisor\models\IRONCLAD-S49-v41954-ema.pt`。首次覆盖会保留原文件。跨游戏版本兼容性需在本机验证。
 
 ```powershell
-.\scripts\install_to_advisor.ps1 -Model "$HOME\Downloads\IRONCLAD-combo-ema.pt"
+.\scripts\install_to_advisor.ps1 -Model "$HOME\Downloads\IRONCLAD-offmeta-ema.pt"
 # 需要恢复时执行
 .\scripts\install_to_advisor.ps1 -RestoreBase
 ```

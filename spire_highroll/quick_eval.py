@@ -18,6 +18,7 @@ from spire.tokenize import Tokenizer
 from spire.train import load_config, load_vocab, make_hosts
 
 from .highroll import combats, snapshot
+from .offmeta import OFFMETA_WEIGHTS, deck_density
 from .warmstart import BASE, SHA256, smoke_batch, verify_outputs
 
 
@@ -36,11 +37,23 @@ def summarize(records):
     win_fights = [c for r in records if r["result"] == "win" for c in r["combats"]]
     act3_scores = [c["score"] for c in win_fights if c.get("act") == 3 and "score" in c]
     win_scores = [c["score"] for c in win_fights if "score" in c]
+    winners = [r for r in records if r["result"] == "win"]
+    ranked = sorted((r for r in winners if {"offmeta_deck", "offmeta_card_count", "offmeta_cards"} <= r.keys()),
+                    key=lambda r: (-r["offmeta_deck"], -r["offmeta_card_count"], r["seed"]))
+
+    def mean(rows, key):
+        values = [row[key] for row in rows if key in row]
+        return float(np.mean(values)) if values else None
+
     wins = len(win_funs)
     n = len(records)
     return dict(wins=wins, n=n, win_rate=wins/n if n else None, wilson95=wilson(wins, n) if n else None,
                 mean_turns=float(np.mean([c["turn"] for c in fights])) if fights else None,
                 ftk_rate=float(np.mean([c["turn"] == 1 for c in fights])) if fights else None,
+                offmeta_deck_mean=mean(winners, "offmeta_deck"),
+                offmeta_cards_mean=mean(winners, "offmeta_card_count"),
+                offmeta_usage_mean=mean(win_fights, "offmeta_usage"),
+                top5_offmeta_seeds=[[r["seed"], r["offmeta_deck"], r["offmeta_cards"]] for r in ranked[:5]],
                 fun_mean=float(np.mean(win_funs)) if win_funs else None,
                 fun_p90=float(np.percentile(win_funs, 90)) if win_funs else None,
                 act3_fun_mean=float(np.mean(act3_scores)) if act3_scores else None,
@@ -54,20 +67,28 @@ def summarize(records):
 
 def run(panel, tag, model, tok, cfg):
     current, traces = {}, {}
+    names = tok.vocab["card"].entries
 
     def start(env, job):
         if job:
-            current[env] = traces[job.seed] = []
+            current[env] = traces[job.seed] = ([], {})
 
     def observe(env, frame, action):
-        current[env].append(snapshot(frame, action, tok.vocab))
+        frames, counts = current[env]
+        frames.append(snapshot(frame, action, tok.vocab, deck_counts=counts))
 
     def finish(record):
-        frames = traces.pop(record["seed"])
+        frames, counts = traces.pop(record["seed"])
+        last = next((s for s in reversed(frames) if not s.turn), None)
+        density = deck_density(last.deck_offmeta, last.deck_drafted) if last else 0.
+        cards = {names[i]: n for i, n in sorted(counts.items(), key=lambda item: -item[1])
+                 if n > 0 and names[i] in OFFMETA_WEIGHTS}
         win = record["result"] == "win"
         fights = combats(frames, win, record.get("combats_won"))
         score = sum(c.score()*c.weight for c in fights)/sum(c.weight for c in fights) if fights else 0.
-        return dict(fun=score, combats=[dict(asdict(c), won=True, score=c.score()) for c in fights])
+        return dict(fun=score, offmeta_deck=density, offmeta_card_count=sum(cards.values()), offmeta_cards=cards,
+                    combats=[dict(asdict(c), won=True, score=c.score(), offmeta_usage=c.offmeta_usage)
+                             for c in fights])
 
     hosts = make_hosts(cfg.hosts, cfg.hosts.envs_per_actor, seed=0, log_dir=cfg.run_dir/"eval-logs", name=tag)
     try:

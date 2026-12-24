@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "characters": {
+    "IRONCLAD": {
+      "families": {
+        "self_harm": {
+          "cards": {
+            "BREAKTHROUGH": 3,
+            "INFERNO": 3,
+            "HEMOKINESIS": 3,
+            "BLOOD_WALL": 3,
+            "RUPTURE": 3,
+            "BLOODLETTING": 3,
+            "SPITE": 3
+          }
+        },
+        "exhaust_nuke": {
+          "cards": {
+            "FIEND_FIRE": 3,
+            "CINDER": 3,
+            "FORGOTTEN_RITUAL": 3,
+            "PACTS_END": 3,
+            "TRUE_GRIT": 3,
+            "DARK_EMBRACE": 3,
+            "BURNING_PACT": 3,
+            "SECOND_WIND": 3
+          }
+        },
+        "strike_circus": {
+          "cards": {
+            "THRASH": 3,
+            "ONE_TWO_PUNCH": 3,
+            "JUGGLING": 3,
+            "PERFECTED_STRIKE": 3,
+            "SETUP_STRIKE": 3,
+            "RAMPAGE": 3,
+            "SWORD_BOOMERANG": 3,
+            "TWIN_STRIKE": 3
+          }
+        },
+        "greedy_heavy": {
+          "cards": {
+            "HOWL_FROM_BEYOND": 3,
+            "WHIRLWIND": 3,
+            "DRUM_OF_BATTLE": 3,
+            "FEED": 3,
+            "PRIMAL_FORCE": 3,
+            "MOLTEN_FIST": 3,
+            "HELLRAISER": 3,
+            "BLUDGEON": 3
+          }
+        },
+        "weird_iron": {
+          "cards": {
+            "ARMAMENTS": 3,
+            "THUNDERCLAP": 3,
+            "TREMBLE": 3,
+            "BODY_SLAM": 3,
+            "VICIOUS": 3,
+            "HEADBUTT": 3,
+            "INFERNAL_BLADE": 3
+          }
+        }
+      }
+    }
+  }
+}
