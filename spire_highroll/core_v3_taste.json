@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "characters": {
+    "IRONCLAD": {
+      "families": {
+        "self_harm": {
+          "cards": {
+            "RUPTURE": 2,
+            "INFERNO": 2,
+            "BREAKTHROUGH": 3,
+            "HEMOKINESIS": 3,
+            "BLOOD_WALL": 3,
+            "BLOODLETTING": 3,
+            "SPITE": 3
+          }
+        },
+        "exhaust_nuke": {
+          "cards": {
+            "FIEND_FIRE": 3,
+            "DARK_EMBRACE": 2,
+            "HOWL_FROM_BEYOND": 3,
+            "PACTS_END": 3,
+            "FORGOTTEN_RITUAL": 3,
+            "DRUM_OF_BATTLE": 3,
+            "CINDER": 3,
+            "TRUE_GRIT": 3,
+            "BURNING_PACT": 3,
+            "SECOND_WIND": 3
+          }
+        },
+        "strike_machine": {
+          "cards": {
+            "HELLRAISER": 2,
+            "PERFECTED_STRIKE": 3,
+            "SETUP_STRIKE": 3,
+            "TWIN_STRIKE": 3,
+            "ONE_TWO_PUNCH": 3,
+            "SWORD_BOOMERANG": 3
+          }
+        },
+        "rampage_thrash": {
+          "cards": {
+            "RAMPAGE": 3,
+            "THRASH": 3,
+            "JUGGLING": 2,
+            "ONE_TWO_PUNCH": 3,
+            "PRIMAL_FORCE": 2,
+            "BLUDGEON": 3,
+            "HEADBUTT": 3
+          }
+        },
+        "feed_heavy": {
+          "cards": {
+            "FEED": 2,
+            "WHIRLWIND": 3,
+            "BLUDGEON": 3,
+            "PRIMAL_FORCE": 2,
+            "BLOODLETTING": 3,
+            "ONE_TWO_PUNCH": 3,
+            "JUGGLING": 2,
+            "MOLTEN_FIST": 3,
+            "HEADBUTT": 3
+          }
+        }
+      }
+    }
+  }
+}

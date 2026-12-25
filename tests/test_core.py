@@ -58,7 +58,8 @@ class Core(unittest.TestCase):
     def test_presets(self):
         for preset, alpha, pi in [("smoke", .4, .02), ("balanced", .4, .02),
                                   ("aggressive", .6, .01), ("fast_kill", .25, .02),
-                                  ("break50", .60, .012), ("combo", .90, .004), ("offmeta_v2", 1.75, .001)]:
+                                  ("break50", .60, .012), ("combo", .90, .004), ("offmeta_v2", 1.75, .001),
+                                  ("core_v3", 1.75, .001)]:
             raw = config(preset)
             path = TMP/(preset+".json")
             path.write_text(json.dumps(raw))
@@ -67,9 +68,10 @@ class Core(unittest.TestCase):
             smoke = preset == "smoke"
             b50 = preset == "break50"
             combo = preset == "combo"
-            rare = preset == "offmeta_v2"
+            core = preset == "core_v3"
+            rare = core or preset == "offmeta_v2"
             tuned = b50 or combo or rare
-            name = preset if preset in ("smoke", "break50", "combo", "offmeta_v2") else "highroll"
+            name = preset if preset in ("smoke", "break50", "combo", "offmeta_v2", "core_v3") else "highroll"
             self.assertEqual(cfg.run_name, name)
             self.assertEqual(cfg.highroll["sync_dir"], "/content/drive/MyDrive/SpireHighRoll/checkpoints/"+name)
             self.assertEqual(cfg.highroll["critic_warmup_updates"], 3 if smoke else (15 if tuned else 10))
@@ -77,7 +79,7 @@ class Core(unittest.TestCase):
             self.assertEqual(cfg.highroll["reward_power"], 1.6 if combo else (1.5 if b50 else 1.0))
             self.assertEqual(cfg.highroll["reward_ref"], .90 if combo else (.65 if b50 else 1.0))
             self.assertEqual(cfg.highroll["mode"],
-                             "fast_kill_only" if preset == "fast_kill" else ("offmeta" if rare else "combo" if combo else "highroll"))
+                             "fast_kill_only" if preset == "fast_kill" else ("core" if core else "offmeta" if rare else "combo" if combo else "highroll"))
             self.assertEqual((cfg.rewards.win, cfg.rewards.hp_coef), (.10, .01) if rare else
                              (.40, .03) if combo else (1.0, .1))
             if rare:
@@ -85,8 +87,10 @@ class Core(unittest.TestCase):
                 self.assertEqual((cfg.rewards.floor, cfg.rewards.elite, cfg.rewards.boss), (.003, .006, .03))
                 self.assertEqual((cfg.rewards.death, cfg.ppo.combat_temperature), (-.02, 1.))
                 self.assertTrue(cfg.ppo.taste.on)
-                self.assertEqual(cfg.ppo.taste, taste.TasteConfig(file=str(offmeta.TASTE_PATH),
-                                 p_episode=.65, eps=.65, seed=202603, p_thin=0., thin_deck=24, start_floor=0))
+                self.assertEqual(cfg.ppo.taste, taste.TasteConfig(file=str(
+                                 offmeta.CORE_TASTE_PATH if core else offmeta.TASTE_PATH),
+                                 p_episode=.70 if core else .65, eps=.65, seed=202604 if core else 202603,
+                                 p_thin=0., thin_deck=24, start_floor=0))
                 k = cfg.ppo.kickstart
                 self.assertEqual((k.v_coef, k.phase, k.fade_updates), (0., 1, 1))
             self.assertEqual(cfg.actor.reset_flags, 15131)
@@ -111,6 +115,75 @@ class Core(unittest.TestCase):
             m = cfg.model.config()
             self.assertTrue(m.public_inputs_v2 and cfg.tokenizer.public_inputs_v2)
             self.assertEqual((m.plan_slots, m.value_vmin, m.value_vmax), (1, -.5, 2.5))
+
+    def test_core_table(self):
+        import warnings
+        v = Vocab.load(UP/"host/vocab/vocab.json")
+        path = offmeta.CORE_TASTE_PATH
+        self.assertEqual(path.read_text(), json.dumps(offmeta.core_taste_table_dict(), indent=2) + "\n")
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "unclosed file", ResourceWarning, r"spire\.taste$")
+            version, table = taste.load_table(str(path), v)
+        families = table[v.id("character", "IRONCLAD")]
+        self.assertEqual((version, len(families)), (1, 5))
+        self.assertEqual(tuple(f.name for f in families), offmeta.CORE_NAMES)
+        self.assertEqual(len(set().union(*(f.cards for f in families))), 32)
+        for f in families:
+            spec = offmeta.CORE_ARCHETYPES[f.name]
+            self.assertEqual({v["card"].entries[i]: cap for i, cap in zip(f.cards, f.caps)},
+                             {k: spec["caps"].get(k, 3) for k in (*spec["anchors"], *spec["supports"])})
+
+    def test_core_scoring_and_gates(self):
+        def scores(**counts):
+            return tuple(offmeta.core_deck_scores(counts).values())
+
+        support = Snapshot(1, 1, play="OTHER", core_plays=(1., 0., 0., 0., 0.))
+        deck = Snapshot(1, 0, core_scores=scores(HEMOKINESIS=3, SPITE=3))
+        empty, = combats([deck, support, support], True)
+        self.assertEqual((empty.core_archetype, empty.core_deck, empty.core_plays, empty.run_core_usage),
+                         ("", 0., 0., 0.))
+        self.assertEqual(replace(empty, core_plays=2.).score("core"), 0.)
+        self.assertEqual(scores(RUPTURE=1)[0], 1/5.5)
+        focused = scores(RUPTURE=1, SPITE=3, BLOOD_WALL=1)[0]
+        self.assertEqual(focused, 5/5.5)
+        self.assertEqual(scores(RUPTURE=2, SPITE=3)[0], 1.)
+        mix = scores(RUPTURE=1, FIEND_FIRE=1, HELLRAISER=1, RAMPAGE=1, FEED=1)
+        self.assertEqual(max(mix), 1/5.5)
+        self.assertLess(max(mix), focused)
+        tied, = combats([replace(deck, core_scores=mix), Snapshot(1, 1)], True)
+        self.assertEqual(tied.core_archetype, "self_harm")
+        deck = replace(deck, core_scores=mix)
+        play = replace(support, core_plays=(0., 1.5, 0., 0., 0.))
+        first, last = combats([deck, support, replace(deck, combats_won=1), replace(play, combats_won=1)], True)
+        for c in (first, last):
+            self.assertEqual(c.core_archetype, "exhaust_nuke")
+            self.assertEqual(c.run_core_usage, .375)
+        self.assertEqual((first.core_plays, last.core_plays), (0., 1.5))
+        deck = replace(deck, core_scores=scores(RUPTURE=2, SPITE=3))
+        dead, = combats([deck, play], True)
+        self.assertEqual(dead.score("core"), .03)
+        late, = combats([deck, support] + [replace(support, turn=7)]*9, True)
+        self.assertEqual((late.total_plays, late.core_plays, late.core_usage), (10, 1., 1/3.5))
+        stall, = combats([deck, replace(support, lethal=True), support], True)
+        self.assertEqual((stall.redundant, stall.guarded_core_usage, stall.run_core_usage), (1, 0., 0.))
+        self.assertAlmostEqual(replace(stall, run_core_usage=1.).score("core"), .55)
+
+    def test_core_ev(self):
+        alpha = config("core_v3")["highroll"]["alpha"]
+
+        def ev(wr, deck, usage, death=.14):
+            c = Combat(1, "normal", core_deck=deck, core_plays=2*usage, run_core_usage=usage)
+            return wr*(.40 + alpha*c.score("core")) + (1-wr)*death
+
+        # Illustrative WR and usage assumptions, not measured policy outcomes.
+        base = ev(.65, 1/5.5, .113)
+        self.assertAlmostEqual(base, .380, places=3)
+        self.assertLess(ev(.55, 1/5.5, .15), base)
+        self.assertLess(ev(.65, 0., 1.), base)
+        self.assertLess(ev(.65, 1., 0.), base)
+        self.assertLess(ev(.14, 1., 1., .08), base)
+        for wr, deck, usage in ((.55, 3/5.5, .35), (.52, 4/5.5, .45), (.48, 1., .55), (.40, 1., .85)):
+            self.assertGreater(ev(wr, deck, usage), base + .10)
 
     def test_offmeta_table(self):
         v = Vocab.load(UP/"host/vocab/vocab.json")
@@ -175,6 +248,9 @@ class Core(unittest.TestCase):
         with patch.object(quick_eval, "make_hosts", return_value=[]), patch.object(quick_eval, "TorchPolicy"), \
                 patch.object(quick_eval, "evaluate", evaluate):
             r, = quick_eval.run([], "test", None, SimpleNamespace(vocab=v), cfg)
+        self.assertEqual((r["core_archetype"], r["core_cards"], r["core_deck"], r["core_score"]),
+                         ("exhaust_nuke", {"FIEND_FIRE": 6}, 4/5.5, 0.))
+        self.assertEqual(deck.core_scores[1], 4/5.5)
         self.assertEqual((r["offmeta_deck"], r["offmeta_card_count"], r["offmeta_cards"]),
                          (.5, 6, {"FIEND_FIRE": 6}))
 
@@ -224,6 +300,52 @@ class Core(unittest.TestCase):
         saturated = score(.50, 1.)
         self.assertLess(ev(.15, saturated, death=.08), base)
         self.assertGreater(ev(.15, saturated), base)
+
+    def test_core_eval_summary(self):
+        from types import SimpleNamespace
+        legacy = dict(seed="legacy", result="win", fun=.5, combats=[])
+        for rows in ([], [legacy]):
+            summary = quick_eval.summarize(rows)
+            for key in ("core_score_mean", "core_usage_mean", "core_deck_mean", "core_locked_rate"):
+                self.assertIsNone(summary[key])
+            self.assertEqual(summary["core_archetype_counts"], {})
+            self.assertEqual(summary["top5_core_seeds"], [])
+            json.dumps(summary, allow_nan=False)
+        rows = [dict(legacy, seed=k, core_score=s, core_usage=.25, core_deck=d,
+                     core_archetype=a, core_cards={}) for k, s, d, a in (
+                         ("B", .5, .5, "self_harm"), ("A", .5, .5, "feed_heavy"),
+                         ("C", .5, 1., "self_harm"), ("D", 0., 0., ""))]
+        summary = quick_eval.summarize(rows + [legacy, dict(rows[0], result="loss")])
+        self.assertEqual((summary["core_score_mean"], summary["core_deck_mean"],
+                          summary["core_usage_mean"], summary["core_locked_rate"]), (.375, .5, .25, .75))
+        self.assertEqual(list(summary["core_archetype_counts"].items()), [("self_harm", 2), ("feed_heavy", 1)])
+        self.assertEqual([x[0] for x in summary["top5_core_seeds"]], list("CAB"))
+        json.dumps(summary, allow_nan=False)
+
+        def evaluate(*args, on_job, on_decision, episode_extra, **kwargs):
+            on_job(0, SimpleNamespace(seed="A"))
+            on_decision(0, None, 0)
+            on_decision(0, None, 1)
+            record = dict(seed="A", result="win")
+            record.update(episode_extra(record))
+            return SimpleNamespace(partial=False, episodes=[record]), None
+
+        def observe(frame, action, vocab, deck_counts):
+            if action:
+                return Snapshot(1, 1, play="OTHER", core_plays=(1.5, 0., 0., 0., 0.))
+            deck_counts[vocab.id("card", "RUPTURE")] = 1
+            return Snapshot(1, 0, core_scores=(1/5.5, 0., 0., 0., 0.))
+
+        cfg = train.build(train.TrainConfig, config("core_v3"))
+        tok = SimpleNamespace(vocab=Vocab.load(UP/"host/vocab/vocab.json"))
+        with patch.object(quick_eval, "make_hosts", return_value=[]), patch.object(quick_eval, "TorchPolicy"), \
+                patch.object(quick_eval, "evaluate", evaluate), patch.object(quick_eval, "snapshot", observe):
+            row, = quick_eval.run([], "test", None, tok, cfg)
+        self.assertEqual((row["core_archetype"], row["core_cards"], row["core_deck"], row["core_usage"]),
+                         ("self_harm", {"RUPTURE": 1}, 1/5.5, .75))
+        self.assertEqual(row["combats"][0]["core_usage"], .75)
+        self.assertEqual(row["combats"][0]["core_score"], row["core_score"])
+        self.assertAlmostEqual(row["core_score"], .60/5.5*(.05 + .95*.75) + .30)
 
     def test_offmeta_summary(self):
         fight = dict(turn=1, played=2, drawn=5, peak_turn_damage=40, strength=0, block=0)
@@ -493,6 +615,13 @@ class Core(unittest.TestCase):
     def test_combo_hl_gauss_margin(self):
         self.check_margin("combo")
 
+    def test_core_hl_gauss_margin(self):
+        for post_map in (False, True):
+            for nine in (False, True):
+                self.check_margin("core_v3", post_map=post_map, nine=nine)
+        self.check_margin("core_v3", cut=True)
+        self.check_margin("core_v3", Result.LOSS)
+
     def test_offmeta_hl_gauss_margin(self):
         for post_map in (False, True):
             for nine in (False, True):
@@ -520,7 +649,8 @@ class Core(unittest.TestCase):
                 m = Facts(MsgType.OBS, 0, Kind.MAP, f_idx, 1, False, .9, 3, False, elites, bosses)
                 # Include noncombat decisions (path, drafting, shops) in the longer CUT fixture.
                 for _ in range(4 if cut else 1):
-                    tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6))
+                    tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6,
+                                                     core_scores=(1., 0., 0., 0., 0.)))
                     st.add_step(0, m, 0, 0, 0., v_init, 0)
                     st0.add_step(0, m, 0, 0, 0., v_init, 0)
                 is_boss = f_idx in (17, 34, 50, 51)
@@ -532,8 +662,9 @@ class Core(unittest.TestCase):
                     rname = "boss" if is_boss else ("elite" if is_elite else "normal")
                     c_fact = Facts(MsgType.OBS, 0, Kind.COMBAT, f_idx, room, True, .85, 5, False, elites, bosses)
                     play = Snapshot(f_idx, 1, [(0, 1, 400)], act=act, room=rname, played=15, drawn=19,
-                                    strength=35, play="OTHER", combats_won=won, offmeta_play=1.)
-                    steps = 15 if cut else 2 if preset == "offmeta_v2" else 1
+                                    strength=35, play="OTHER", combats_won=won, offmeta_play=1.,
+                                    core_plays=(1., 0., 0., 0., 0.))
+                    steps = 15 if cut else 2 if preset in ("offmeta_v2", "core_v3") else 1
                     for _ in range(steps):
                         tr.telemetry.append(play)
                         st.add_step(0, c_fact, 0, 0, 0., v_init, 0)
@@ -542,7 +673,7 @@ class Core(unittest.TestCase):
                         elites += 1
                     if is_boss:
                         bosses += 1
-                    if preset == "offmeta_v2" and f_idx == 51 and not post_map:
+                    if preset in ("offmeta_v2", "core_v3") and f_idx == 51 and not post_map:
                         # The last combat transitions directly to WIN or death.
                         won += int(result == Result.WIN)
                         bosses -= int(result == Result.LOSS)
@@ -551,7 +682,8 @@ class Core(unittest.TestCase):
                     post = Facts(MsgType.OBS, 0, Kind.MAP, f_idx, 1, False, .85, 3, False, elites, bosses)
                     # Reward selection and post-combat decisions.
                     for _ in range(4 if cut else 1):
-                        tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6))
+                        tr.telemetry.append(Snapshot(f_idx, 0, combats_won=won, deck_offmeta=6., deck_drafted=6,
+                                                     core_scores=(1., 0., 0., 0., 0.)))
                         st.add_step(0, post, 0, 0, 0., v_init, 0)
                         st0.add_step(0, post, 0, 0, 0., v_init, 0)
             term = Facts(MsgType.TERMINAL, result, Kind.NONE, 51, 3, False, 0., 0, False, elites, bosses)
@@ -605,6 +737,7 @@ class Core(unittest.TestCase):
         extra[A.SRC_ROW] = 1
         f.actions.append(extra)
         self.assertEqual(snapshot(f, 2, v).offmeta_play, 1.)
+        self.assertEqual(snapshot(f, 2, v).core_plays, (0., 1.5, 0., 0., 0.))
         for choice in (1, 2):
             c = combats([snapshot(f, choice, v), snapshot(f, 0, v)], True)[0]
             self.assertEqual(c.redundant, 1)
@@ -662,6 +795,12 @@ class Core(unittest.TestCase):
         self.assertTrue(lr.opt.state)
 
     def test_offmeta_taste_training(self):
+        self.check_taste_training("offmeta_v2")
+
+    def test_core_taste_training(self):
+        self.check_taste_training("core_v3")
+
+    def check_taste_training(self, preset):
         import warnings
         from spire.actor import Actor, ActorConfig, EpisodeDist, EpisodeSampler, TorchPolicy
         from spire.synth import FakeHost, FakeHostConfig
@@ -671,7 +810,7 @@ class Core(unittest.TestCase):
         tok = Tokenizer(v)
         net = SpireNet(tok.layout, ModelConfig(d_model=64, n_layers=2, n_heads=4, d_ff=128,
                        d_id=16, d_cond=16, d_static=32, value_bins=51))
-        cfg = train.build(train.TrainConfig, config("offmeta_v2"))
+        cfg = train.build(train.TrainConfig, config(preset))
         # FakeHost offers synthetic card IDs. Give every episode a matching family.
         path = TMP/"synthetic_taste.json"
         family = {"cards": dict.fromkeys(v["card"].entries[2:], 3)}
@@ -1038,9 +1177,9 @@ class Core(unittest.TestCase):
             self.assertLess(purge, build.index("from spire_highroll." + module))
         assignments = {node.targets[0].id: node.value for node in ast.parse(build).body
                        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
-        self.assertEqual(ast.literal_eval(assignments["PRESET"]), "offmeta_v2")
+        self.assertEqual(ast.literal_eval(assignments["PRESET"]), "core_v3")
         mapping = compile(ast.Expression(assignments["run_name"]), "<cell 1>", "eval")
-        for preset in ("offmeta_v2", "combo", "break50", "balanced", "aggressive", "fast_kill"):
+        for preset in ("core_v3", "offmeta_v2", "combo", "break50", "balanced", "aggressive", "fast_kill"):
             self.assertEqual(eval(mapping, {"__builtins__": {}, "PRESET": preset}), config(preset)["run_name"])
         self.assertIn("https://github.com/MetalLee/SpireHighRoll.git", build)
         self.assertIn('("L4", "A100", "H100")', build)

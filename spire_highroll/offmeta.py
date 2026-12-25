@@ -30,3 +30,56 @@ def taste_table_dict():
     families = {name: {"cards": dict.fromkeys(cards, TASTE_COPY_CAP)}
                 for name, cards in OFFMETA_FAMILIES.items()}
     return {"version": 1, "characters": {"IRONCLAD": {"families": families}}}
+
+
+CORE_ARCHETYPES = {
+    "self_harm": {
+        "anchors": ("RUPTURE", "INFERNO"),
+        "supports": ("BREAKTHROUGH", "HEMOKINESIS", "BLOOD_WALL", "BLOODLETTING", "SPITE"),
+        "caps": {"RUPTURE": 2, "INFERNO": 2},
+    },
+    "exhaust_nuke": {
+        "anchors": ("FIEND_FIRE", "DARK_EMBRACE", "HOWL_FROM_BEYOND", "PACTS_END"),
+        "supports": ("FORGOTTEN_RITUAL", "DRUM_OF_BATTLE", "CINDER", "TRUE_GRIT", "BURNING_PACT", "SECOND_WIND"),
+        "caps": {"DARK_EMBRACE": 2},
+    },
+    "strike_machine": {
+        "anchors": ("HELLRAISER", "PERFECTED_STRIKE"),
+        "supports": ("SETUP_STRIKE", "TWIN_STRIKE", "ONE_TWO_PUNCH", "SWORD_BOOMERANG"),
+        "caps": {"HELLRAISER": 2},
+    },
+    "rampage_thrash": {
+        "anchors": ("RAMPAGE", "THRASH", "JUGGLING"),
+        "supports": ("ONE_TWO_PUNCH", "PRIMAL_FORCE", "BLUDGEON", "HEADBUTT"),
+        "caps": {"JUGGLING": 2, "PRIMAL_FORCE": 2},
+    },
+    "feed_heavy": {
+        "anchors": ("FEED", "WHIRLWIND", "BLUDGEON", "PRIMAL_FORCE"),
+        "supports": ("BLOODLETTING", "ONE_TWO_PUNCH", "JUGGLING", "MOLTEN_FIST", "HEADBUTT"),
+        "caps": {"FEED": 2, "PRIMAL_FORCE": 2, "JUGGLING": 2},
+    },
+}
+CORE_NAMES = tuple(CORE_ARCHETYPES)
+CORE_COPY_CAP = 3
+CORE_TASTE_PATH = Path(__file__).resolve().with_name("core_v3_taste.json")
+
+
+def core_deck_score(counts, anchors, supports):
+    """Shared by named eval decks and numeric snapshot IDs."""
+    a = sum(min(CORE_COPY_CAP, counts.get(c, 0)) for c in anchors)
+    if a <= 0:
+        return 0.
+    s = sum(min(CORE_COPY_CAP, counts.get(c, 0)) for c in supports)
+    return min(1., max(0., (1.5*a + s - .5)/5.5))
+
+
+def core_deck_scores(counts) -> dict[str, float]:
+    return {name: core_deck_score(counts, spec["anchors"], spec["supports"])
+            for name, spec in CORE_ARCHETYPES.items()}
+
+
+def core_taste_table_dict():
+    families = {name: {"cards": {c: spec["caps"].get(c, TASTE_COPY_CAP)
+                                 for c in (*spec["anchors"], *spec["supports"])}}
+                for name, spec in CORE_ARCHETYPES.items()}
+    return {"version": 1, "characters": {"IRONCLAD": {"families": families}}}

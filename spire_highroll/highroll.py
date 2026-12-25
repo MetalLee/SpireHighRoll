@@ -9,7 +9,8 @@ import numpy as np
 from spire.schema import (ActionCol as A, CardCol, CreatureCol as C, CreatureKind,
                           G, PowerCol as P, SeatCol as S, Table, VarCol as V, Verb, Zone)
 
-from .offmeta import COPY_CAP, OFFMETA_STARTERS, OFFMETA_WEIGHTS, deck_density
+from .offmeta import (COPY_CAP, CORE_ARCHETYPES, CORE_NAMES, OFFMETA_STARTERS, OFFMETA_WEIGHTS,
+                      core_deck_score, deck_density)
 
 VALUE_CARDS = {"ALCHEMIZE", "FEED", "GENETIC_ALGORITHM", "HAND_OF_GREED", "NOT_YET", "REAPER_FORM", "WISH"}
 GUARDS = {"BUFFER_POWER", "HARDENED_SHELL_POWER", "HARD_TO_KILL_POWER", "ILLUSION_POWER",
@@ -22,7 +23,12 @@ def _vocab_cache(vocab):
     def ids(category, names):
         return {i: name for name in names if (i := vocab.id(category, name)) > 1}
 
-    return SimpleNamespace(strength=ids("power", ["STRENGTH_POWER"]),
+    anchors = tuple(frozenset(ids("card", spec["anchors"])) for spec in CORE_ARCHETYPES.values())
+    supports = tuple(frozenset(ids("card", spec["supports"])) for spec in CORE_ARCHETYPES.values())
+    weights = tuple(dict.fromkeys(a, 1.5) | dict.fromkeys(s, 1.) for a, s in zip(anchors, supports))
+    return SimpleNamespace(core_anchors=anchors, core_supports=supports, core_play_weights=weights,
+                           core_card_ids=frozenset().union(*weights),
+                           strength=ids("power", ["STRENGTH_POWER"]),
                            guards=ids("power", GUARDS), cards=ids("card", VALUE_CARDS),
                            starters=set(ids("card", OFFMETA_STARTERS)),
                            offmeta={i: OFFMETA_WEIGHTS[k] for i, k in ids("card", OFFMETA_WEIGHTS).items()},
@@ -43,6 +49,17 @@ def scaled(x, base, cap):
     return min(1., math.log1p(max(0, x-base))/math.log1p(cap))
 
 
+def _core_usage(plays, total):
+    return min(1., plays / max(2., .35*total))
+
+
+def _core_score(deck, run_usage, guarded_usage, redundant):
+    if deck <= 0.:
+        return 0.
+    raw = .60*deck*(.05 + .95*run_usage) + .40*guarded_usage
+    return min(1., max(0., raw - .05*min(3, redundant)))
+
+
 @dataclass
 class Combat:
     act: int
@@ -59,6 +76,18 @@ class Combat:
     offmeta_plays: float = 0.
     total_plays: int = 0
     run_offmeta_usage: float = 0.
+    core_deck: float = 0.
+    core_plays: float = 0.
+    run_core_usage: float = 0.
+    core_archetype: str = ""
+
+    @property
+    def core_usage(self):
+        return _core_usage(self.core_plays, self.total_plays)
+
+    @property
+    def guarded_core_usage(self):
+        return self.guard * (self.redundant == 0) * self.core_usage
 
     @property
     def guard(self):
@@ -80,6 +109,8 @@ class Combat:
         s = speed(self.turn, self.room)
         if mode == "fast_kill_only":
             return s
+        if mode == "core":
+            return _core_score(self.core_deck, self.run_core_usage, self.guarded_core_usage, self.redundant)
         if mode not in ("highroll", "combo", "offmeta"):
             raise ValueError(mode)
         if mode == "offmeta":
@@ -117,6 +148,8 @@ class Snapshot:
     offmeta_play: float = 0.
     deck_offmeta: float = 0.
     deck_drafted: int = 0
+    core_scores: tuple[float, ...] = ()
+    core_plays: tuple[float, ...] = ()
 
 
 def _lethal_rows(frame, vocab, banned):
@@ -169,7 +202,9 @@ def snapshot(frame, action, vocab, banned=(), *, deck_counts=None):
                 counts[cid] = counts.get(cid, 0) + int(row[CardCol.COUNT])
         mass = sum(min(COPY_CAP, n)*w for cid, n in counts.items() if (w := ids.offmeta.get(cid, 0.)) > 0.)
         return Snapshot(g[G.TOTAL_FLOOR], 0, combats_won=count,
-                        deck_offmeta=mass, deck_drafted=sum(counts.values()))
+                        deck_offmeta=mass, deck_drafted=sum(counts.values()),
+                        core_scores=tuple(core_deck_score(counts, a, s)
+                                          for a, s in zip(ids.core_anchors, ids.core_supports)))
     seat = frame.table(Table.SEATS)[0]
     foes = [(int(e[C.SLOT_ID]), int(e[C.MODEL_ID]), int(e[C.HP]))
             for e in frame.table(Table.CREATURES) if e[C.KIND] == CreatureKind.ENEMY and e[C.HP] > 0]
@@ -177,19 +212,22 @@ def snapshot(frame, action, vocab, banned=(), *, deck_counts=None):
                    if p[P.OWNER_ROW] == seat[S.CREATURE_ROW] and p[P.POWER_ID] in ids.strength)
     a = frame.actions[action]
     play = ""
+    core_plays = ()
     offmeta_play = 0.
     if a[A.VERB] == Verb.PLAY_CARD:
         card = frame.table(Table.CARDS)[a[A.SRC_ROW]]
         cid = int(card[CardCol.CARD_ID])
         play = ids.cards.get(cid, "OTHER")
         offmeta_play = ids.offmeta.get(cid, 0.)
+        if cid in ids.core_card_ids:
+            core_plays = tuple(w.get(cid, 0.) for w in ids.core_play_weights)
     lethal = _lethal_rows(frame, vocab, banned) if a[A.VERB] in (Verb.PLAY_CARD, Verb.END_TURN) else set()
     room = ids.rooms.get(g[G.ROOM_TYPE], "normal")
     return Snapshot(g[G.TOTAL_FLOOR], max(1, int(seat[S.TURN_NUMBER])), foes,
                     min(3, max(1, g[G.ACT_INDEX]+1)), room,
                     int(seat[S.CARDS_PLAYED_TURN]), int(seat[S.CARDS_DRAWN_TURN]),
                     strength, int(seat[S.BLOCK]), tuple(int(seat[i]) for i in (S.HP, S.MAX_HP, S.GOLD)),
-                    play, bool(lethal) and action not in lethal, count, offmeta_play)
+                    play, bool(lethal) and action not in lethal, count, offmeta_play, core_plays=core_plays)
 
 
 def _damage_delta(prev_enemies, cur_enemies):
@@ -216,6 +254,7 @@ def _damage_delta(prev_enemies, cur_enemies):
 def combats(frames, won, terminal_combats_won=None):
     """Only a counter increment or the winning terminal confirms a kill."""
     result = []
+    fight_plays = []
     prev = last_deck = None
     for i, cur in enumerate(frames):
         if cur is None or not cur.turn:
@@ -225,6 +264,7 @@ def combats(frames, won, terminal_combats_won=None):
             continue
         if prev is None:
             c = Combat(cur.act, cur.room)
+            fight_core = [0.] * len(CORE_NAMES)
             damage = 0
         elif prev.turn != cur.turn:
             damage = 0
@@ -236,6 +276,9 @@ def combats(frames, won, terminal_combats_won=None):
         c.total_plays += int(bool(cur.play))
         if cur.turn <= 6:
             c.offmeta_plays += cur.offmeta_play
+            if cur.core_plays:
+                for f, weight in enumerate(cur.core_plays):
+                    fight_core[f] += weight
             if continues or killed:
                 damage += _damage_delta(cur.enemies, nxt.enemies if continues else [])
                 c.peak_turn_damage = max(c.peak_turn_damage, damage)
@@ -249,12 +292,35 @@ def combats(frames, won, terminal_combats_won=None):
         c.end, c.turn = i, cur.turn
         if killed:
             result.append(c)
+            fight_plays.append(fight_core)
         prev = cur if continues else None
     density = deck_density(last_deck.deck_offmeta, last_deck.deck_drafted) if last_deck else 0.
     run_usage = sum(c.guarded_usage for c in result)/len(result) if result else 0.
     for c in result:
         c.deck_offmeta = density
         c.run_offmeta_usage = run_usage
+
+    # Rank whole runs, never allowing a different family to win each fight.
+    scores = last_deck.core_scores if last_deck else ()
+    eligible = [f for f, score in enumerate(scores) if score > 0.]
+    if eligible and result:
+        total_weight = sum(c.weight for c in result)
+
+        run_usages = {}
+        episode_scores = {}
+        for f in eligible:
+            guarded = [c.guard * (c.redundant == 0) * _core_usage(plays[f], c.total_plays)
+                       for c, plays in zip(result, fight_plays)]
+            usage = run_usages[f] = sum(guarded)/len(result)
+            episode_scores[f] = sum(c.weight * _core_score(scores[f], usage, gu, c.redundant)
+                                    for c, gu in zip(result, guarded))/total_weight
+
+        best = max(eligible, key=lambda f: (episode_scores[f], scores[f], -f))
+        for c, plays in zip(result, fight_plays):
+            c.core_deck = scores[best]
+            c.core_plays = plays[best]
+            c.run_core_usage = run_usages[best]
+            c.core_archetype = CORE_NAMES[best]
     return result
 
 

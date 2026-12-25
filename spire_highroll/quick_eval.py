@@ -1,5 +1,6 @@
 """Paired greedy A10 evaluation with a shared, deterministic panel."""
 import argparse
+from collections import Counter
 from dataclasses import asdict
 import json
 import math
@@ -18,7 +19,7 @@ from spire.tokenize import Tokenizer
 from spire.train import load_config, load_vocab, make_hosts
 
 from .highroll import combats, snapshot
-from .offmeta import OFFMETA_WEIGHTS, deck_density
+from .offmeta import CORE_ARCHETYPES, OFFMETA_WEIGHTS, core_deck_scores, deck_density
 from .warmstart import BASE, SHA256, smoke_batch, verify_outputs
 
 
@@ -41,6 +42,12 @@ def summarize(records):
     ranked = sorted((r for r in winners if {"offmeta_deck", "offmeta_card_count", "offmeta_cards"} <= r.keys()),
                     key=lambda r: (-r["offmeta_deck"], -r["offmeta_card_count"], r["seed"]))
 
+    keys = {"core_score", "core_deck", "core_usage", "core_archetype", "core_cards"}
+    cores = [r for r in winners if keys <= r.keys()]
+    locked = Counter(r["core_archetype"] for r in cores if r["core_deck"] >= .50)
+    top = sorted((r for r in cores if r["core_archetype"]),
+                 key=lambda r: (-r["core_score"], -r["core_deck"], r["seed"]))
+
     def mean(rows, key):
         values = [row[key] for row in rows if key in row]
         return float(np.mean(values)) if values else None
@@ -50,6 +57,13 @@ def summarize(records):
     return dict(wins=wins, n=n, win_rate=wins/n if n else None, wilson95=wilson(wins, n) if n else None,
                 mean_turns=float(np.mean([c["turn"] for c in fights])) if fights else None,
                 ftk_rate=float(np.mean([c["turn"] == 1 for c in fights])) if fights else None,
+                core_score_mean=mean(cores, "core_score"),
+                core_deck_mean=mean(cores, "core_deck"),
+                core_usage_mean=mean(cores, "core_usage"),
+                core_locked_rate=sum(locked.values())/len(cores) if cores else None,
+                core_archetype_counts=dict(sorted(locked.items(), key=lambda x: (-x[1], x[0]))),
+                top5_core_seeds=[[r["seed"], r["core_archetype"], r["core_score"], r["core_deck"],
+                                  r["core_cards"]] for r in top[:5]],
                 offmeta_deck_mean=mean(winners, "offmeta_deck"),
                 offmeta_cards_mean=mean(winners, "offmeta_card_count"),
                 offmeta_usage_mean=mean(win_fights, "offmeta_usage"),
@@ -86,8 +100,20 @@ def run(panel, tag, model, tok, cfg):
         win = record["result"] == "win"
         fights = combats(frames, win, record.get("combats_won"))
         score = sum(c.score()*c.weight for c in fights)/sum(c.weight for c in fights) if fights else 0.
-        return dict(fun=score, offmeta_deck=density, offmeta_card_count=sum(cards.values()), offmeta_cards=cards,
-                    combats=[dict(asdict(c), won=True, score=c.score(), offmeta_usage=c.offmeta_usage)
+        deck_named = {names[i]: n for i, n in counts.items() if n > 0}
+        cscores = core_deck_scores(deck_named)
+        arch = (fights[0].core_archetype if fights else "") or max(
+            (k for k, value in cscores.items() if value > 0.), key=cscores.get, default="")
+        core_cards = {}
+        if arch:
+            spec = CORE_ARCHETYPES[arch]
+            core_cards = {k: deck_named[k] for k in (*spec["anchors"], *spec["supports"]) if k in deck_named}
+        core_score = sum(c.score("core")*c.weight for c in fights)/sum(c.weight for c in fights) if fights else 0.
+        return dict(core_archetype=arch, core_deck=cscores.get(arch, 0.), core_cards=core_cards,
+                    core_score=core_score, core_usage=sum(c.core_usage for c in fights)/len(fights) if fights else 0.,
+                    fun=score, offmeta_deck=density, offmeta_card_count=sum(cards.values()), offmeta_cards=cards,
+                    combats=[dict(asdict(c), won=True, score=c.score(), offmeta_usage=c.offmeta_usage,
+                                  core_usage=c.core_usage, core_score=c.score("core"))
                              for c in fights])
 
     hosts = make_hosts(cfg.hosts, cfg.hosts.envs_per_actor, seed=0, log_dir=cfg.run_dir/"eval-logs", name=tag)
